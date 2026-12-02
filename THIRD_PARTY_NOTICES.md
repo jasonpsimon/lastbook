@@ -14,6 +14,7 @@ Versions are the pins in `packaging/requirements*.txt`, `packaging/llm/*.sh`, `p
 
 | Component | Version | Licence | Source | Checked |
 |---|---|---|---|---|
+| Natural Earth 1:10m admin 0 countries and admin 1 states/provinces, simplified in `web/regions.json` by `tools/build_regions.py` | 1:10m | Public domain | Natural Earth cultural vectors | Upstream: public domain, as identified in the source data specification |
 | Nunito (`web/Nunito-Variable.woff2`, the Ask page's headings; the same file as `website-next/fonts/`), copied into the app with `web/` | variable, as in `website-next/fonts/` | SIL Open Font License 1.1 | https://github.com/googlefonts/nunito | Checked: `web/Nunito-OFL.txt` |
 | pypdfium2 (Mac source fallback and app bundle) | 5.15.2 | Apache-2.0 or BSD-3-Clause. Data files CC-BY-4.0 | https://github.com/pypdfium2-team/pypdfium2/releases/tag/5.15.2 | Checked: `engine/vendor-macos/pypdfium2-5.15.2.dist-info/licenses/` |
 | PDFium and its bundled libraries (Mac) | 159.0.8149.0 | BSD-3-Clause (The PDFium Authors). Each bundled library has its own licence | https://pdfium.googlesource.com/pdfium | Checked: `engine/vendor-macos/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/` |
