@@ -31,7 +31,9 @@ class RegionPicker(unittest.TestCase):
 <script>
 try {{
   const host = document.getElementById('picker');
-  RegionPicker.mount(host, {{regions: {regions}, mode: 'manage',
+  const countKeys = [];
+  const picker = RegionPicker.mount(host, {{regions: {regions}, mode: 'manage',
+    t(key) {{ if (key.startsWith('selected')) countKeys.push(key); return key }},
     maps: [{{id:'KS',download_bytes:1e9,installed_bytes:3e9}},
            {{id:'MO',download_bytes:1e9,installed_bytes:2.3e9}},
            {{id:'NE',download_bytes:1e9,installed_bytes:2e9}}],
@@ -46,6 +48,15 @@ try {{
   if (host.querySelector('[data-row="US-MO"] .rp-badge').textContent !== 'Will remove') throw Error('Missing removal badge');
   host.querySelector('[data-place="US-MO"]').click();
   if (detail('US-MO') !== 'Installed · 2.3 GB on disk') throw Error(detail('US-MO'));
+  const count = () => host.querySelector('.rp-selection > b').textContent;
+  if (count() !== '2 places selected') throw Error(count());
+  host.querySelector('[data-place="US-MO"]').click();
+  if (count() !== '1 place selected') throw Error(count());
+  if (!countKeys.includes('selectedOne')) throw Error('Singular count bypassed translation');
+  host.querySelector('[data-place="US-KS"]').click();
+  if (count() !== '0 places selected') throw Error(count());
+  picker.set({{installed:[],selected:[]}});
+  if (host.querySelector('.rp-chips').textContent !== 'No places selected.') throw Error('Missing empty wording');
   document.body.dataset.test = 'passed';
 }} catch (error) {{ document.body.dataset.test = error.message; }}
 </script>''', encoding='utf-8')
@@ -57,6 +68,47 @@ try {{
             marker = re.search(r'<body[^>]*data-test="([^"]*)"', result.stdout)
             self.assertIsNotNone(marker, result.stdout[:500])
             self.assertEqual(marker[1] if marker else '', 'passed')
+
+
+    @unittest.skipUnless(shutil.which('chromium-browser') and shutil.which('bash'), 'needs Chromium and bash')
+    def test_setup_counts_base_staging_without_map_additions(self):
+        import copy
+        import threading
+        from http.server import ThreadingHTTPServer
+        from app.tests import picker_browser, setup_stub
+
+        class Handler(setup_stub.H):
+            def do_POST(self):
+                self.send(403, {'error': 'Read-only fixture.'})
+
+        previous = setup_stub.STUB
+        setup_stub.STUB = setup_stub.Stub('mac-small')
+        setup_stub.STUB.M = copy.deepcopy(setup_stub.STUB.M)
+        small = setup_stub.STUB.M['packs'][0]
+        small['installed_bytes'] = 3 * 10 ** 9
+        small['files'][0]['size'] = 2 * 10 ** 9
+        setup_stub.STUB.s['hardware']['disks'][0]['free_bytes'] = 10 ** 9
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        browser = None
+        try:
+            browser = picker_browser.Browser()
+            browser.open(f'http://lastbook.invalid:{server.server_port}/ui/setup.html')
+            browser.wait("!!document.querySelector('#regionPicker .rp-footer')")
+            self.assertEqual(browser.js("document.querySelector('#regionPicker').dataset.fits"), 'false')
+            self.assertEqual(browser.js("document.querySelector('.rp-nums span:nth-child(3) b').textContent"), '6.5 GB')
+            self.assertTrue(browser.js("document.querySelector('#start').disabled"))
+            self.assertEqual(setup_stub.STUB.requests, [])
+        finally:
+            try:
+                if browser is not None:
+                    browser.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+                worker.join()
+                setup_stub.STUB = previous
 
 
 if __name__ == '__main__':

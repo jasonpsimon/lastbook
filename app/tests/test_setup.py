@@ -4620,7 +4620,9 @@ class PendingRemovals(Base):
         saved = pending.read_bytes()
         self.assertTrue(json.loads(saved)['switched'])
         setup = self.setup('manage', current=library, manifest=mf)
-        self.assertTrue(setup.remove_map('CA').get('ok'))
+        with mock.patch.object(hardware, 'disk_of', return_value=(0, 10 ** 12)) as disk:
+            self.assertTrue(setup.remove_map('CA').get('ok'))
+        disk.assert_not_called()
         self.assertNotIn('CA', install.map_dirs(library))
         self.assertEqual(pending.read_bytes(), saved)
 

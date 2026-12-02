@@ -222,9 +222,10 @@
       const sum = (ids, key) => [...ids].reduce((n, k) => n + bytes(k, key), 0);
       const downloadBytes = sum(add, 'download_bytes'), addedDisk = sum(add, 'installed_bytes');
       const freed = sum(remove, 'installed_bytes');
-      const needBytes = add.size ? Math.max(0, (opts.baseNeedBytes ?? 0) + downloadBytes + addedDisk + (opts.marginBytes ?? 2e9)) : 0;
+      const staging = add.size > 0 || (opts.baseNeedBytes ?? 0) > 0;
+      const needBytes = staging ? Math.max(0, (opts.baseNeedBytes ?? 0) + downloadBytes + addedDisk + (opts.marginBytes ?? 2e9)) : 0;
       return {add: [...add].sort(), remove: [...remove].sort(), downloadBytes,
-        diskBytes: addedDisk - freed, needBytes, fits: !add.size ? true : opts.freeBytes == null ? null : needBytes <= opts.freeBytes};
+        diskBytes: addedDisk - freed, needBytes, fits: !staging ? true : opts.freeBytes == null ? null : needBytes <= opts.freeBytes};
     }
     function neighbors() {
       const result = new Set();
