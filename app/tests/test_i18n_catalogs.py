@@ -207,6 +207,31 @@ class GermanWording(unittest.TestCase):
         self.assertLessEqual(same, {'nav.chat', 'nav.videos', 'nav.video', 'search.filter'})
 
 
+class CompleteDesktopCatalogues(unittest.TestCase):
+    """docs/i18n.md promises whole-desktop coverage for Dutch and es-419."""
+
+    def test_covers_the_whole_english_catalogue(self):
+        load = lambda name: json.loads((ROOT / 'translations' / 'desktop' / name).read_text(encoding='utf-8'))
+        english = load('en.json')
+        for locale in ('nl', 'es-419'):
+            translated = load(locale + '.json')
+            with self.subTest(locale=locale):
+                self.assertEqual(set(translated), set(english))
+                for key, source in english.items():
+                    with self.subTest(locale=locale, key=key):
+                        value = translated[key]
+                        self.assertIsInstance(value, type(source))
+                        if isinstance(source, dict):
+                            self.assertEqual(set(value), set(source))
+                            for form in source:
+                                with self.subTest(form=form):
+                                    self.assertEqual(catalogues.placeholders(value[form]),
+                                                     catalogues.placeholders(source[form]))
+                        else:
+                            self.assertEqual(catalogues.placeholders(value),
+                                             catalogues.placeholders(source))
+
+
 class DutchWording(unittest.TestCase):
     """The nl catalogue keeps the conventions in docs/i18n.md#dutch-nl: informal "je" throughout, and different words for
     Setup (inrichten) and Settings (Instellingen), which "instellen" and "Instellingen" would not give."""
@@ -267,7 +292,8 @@ class SpanishWording(unittest.TestCase):
     def test_state_prompt_and_everyday_words(self):
         self.assertIn('estado o región', self.es['setup.chooseIntro'])
         self.assertIn('computadora', self.es['setup.loading'])
-        everything = ' '.join(self.es.values())
+        everything = ' '.join(text for value in self.es.values()
+                              for text in (value.values() if isinstance(value, dict) else [value]))
         for avoid in (' equipo', 'Equipo', 'ordenador', 'vídeo', 'Vídeo'):
             self.assertNotIn(avoid, everything)
         self.assertEqual(self.es['language.unavailable'], 'El idioma guardado no está disponible. Lastbook usa inglés.')
