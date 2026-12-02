@@ -180,6 +180,35 @@ class MultiMapTest(unittest.TestCase):
         self.assertEqual(install.map_unit(self.lib, 'CA'), self.lib)
         self.assertFalse((self.lib / 'derived/geo/maps/RJ/map-set.json').exists())
 
+    def test_live_removal_releases_worker_queries_before_moving_or_deleting(self):
+        from engine import map_sets
+        from concurrent.futures import ThreadPoolExecutor
+        make_library(self.lib)
+        install.add_map(self.lib, 'RJ', self._src('RJ', b''))
+        path = install.map_unit(self.lib, 'RJ') / 'derived/geo/national.sqlite'
+        with ThreadPoolExecutor(1) as pool:
+            handle = pool.submit(map_sets.connection, self.lib, path).result()
+            self.assertEqual(pool.submit(lambda: handle.execute('SELECT 1').fetchone()).result(), (1,))
+            replace, rmtree = install.os.replace, install.shutil.rmtree
+            checked = []
+            def released():
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    handle.execute('SELECT 1')
+                checked.append(True)
+            def move(src, dst):
+                if Path(src) == path:
+                    released()  # Windows also refuses renaming an open SQLite file.
+                return replace(src, dst)
+            def delete(target, *args, **kwargs):
+                released()
+                return rmtree(target, *args, **kwargs)
+            with mock.patch.object(install.os, 'replace', side_effect=move), mock.patch.object(install.shutil, 'rmtree', side_effect=delete):
+                install.remove_map(self.lib, 'RJ')
+            self.assertGreaterEqual(len(checked), 2)
+            self.assertIsNone(pool.submit(map_sets.connection, self.lib, path).result())
+        self.assertFalse(path.exists())
+        self.assertNotIn('RJ', install.map_dirs(self.lib))
+
     def test_included_pack_map_cannot_be_removed(self):
         make_library(self.lib, 'CA')
         (self.lib / 'pack.json').write_text('{"map":"CA"}')

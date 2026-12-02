@@ -1,4 +1,5 @@
 """Installed map units in stable order. No active-map selection is used for reading."""
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 import json
 import math
@@ -25,6 +26,64 @@ class MapSet:
 
 
 _tls = threading.local()
+_gate = threading.RLock()
+_generations = {}
+
+
+class _Rows:
+    """Detached query results, so a partially consumed cursor cannot lock a map file."""
+    def __init__(self, rows):
+        self.rows = iter(rows)
+
+    def __iter__(self):
+        return self.rows
+
+    def fetchone(self):
+        return next(self.rows, None)
+
+    def fetchall(self):
+        return list(self.rows)
+
+
+class _ReadOnly:
+    """A cached query description, not a persistent SQLite file handle."""
+    def __init__(self, lib, path):
+        self.lib, self.path = lib, path
+        self.generation = _generations.get(lib, 0)
+        self.closed = False
+        self.functions = {}
+
+    def close(self):
+        self.closed = True
+
+    def create_function(self, name, nargs, func, **options):
+        self.functions[name] = (nargs, func, options)
+
+    def execute(self, sql, args=()):
+        with _gate:
+            if self.closed or self.generation != _generations.get(self.lib, 0):
+                raise sqlite3.ProgrammingError('Map query handle has been released')
+            with closing(sqlite3.connect(ro_uri(self.path), uri=True)) as db:
+                db.execute('PRAGMA query_only=ON')
+                for name, (nargs, func, options) in self.functions.items():
+                    db.create_function(name, nargs, func, **options)
+                return _Rows(db.execute(sql, args).fetchall())
+
+
+def close_all(lib):
+    """Invalidate query handles in every thread. No idle handle owns an open SQLite file."""
+    with _gate:
+        lib = Path(lib).resolve()
+        _generations[lib] = _generations.get(lib, 0) + 1
+
+
+@contextmanager
+def releasing(lib):
+    """Wait for in-flight queries, then prevent new opens while live files are removed."""
+    with _gate:
+        close_all(lib)
+        yield
+
 
 
 def stamp(path):
@@ -36,15 +95,26 @@ def stamp(path):
 
 
 def _state(lib):
+    with _gate:
+        return _read_state(lib)
+
+
+def _read_state(lib):
     lib = Path(lib).resolve()
-    token = (lib, stamp(lib / install.REGISTRY), stamp(lib / 'map-set.json'))
+    token = (lib, _generations.get(lib, 0), stamp(lib / install.REGISTRY), stamp(lib / 'map-set.json'),
+             stamp(lib / 'pack.json'), stamp(lib / 'derived/geo/maps'))
     if getattr(_tls, 'token', None) != token:
         for _, db in getattr(_tls, 'connections', {}).values():
             db.close()
         _tls.connections = {}
+        _tls.boxes = {}
+        try:
+            names = sorted(install.map_dirs(lib))
+            sets = tuple(MapSet(name, install.map_unit(lib, name)) for name in names) or (MapSet('base', lib),)
+        except (install.Refused, ValueError):
+            sets = (MapSet('base', lib),)  # read only the trusted flat data, never guessed registry paths
+        _tls.sets = sets
         _tls.token = token
-        names = sorted(install.map_dirs(lib))
-        _tls.sets = tuple(MapSet(name, install.map_unit(lib, name)) for name in names) or (MapSet('base', lib),)
     return _tls
 
 
@@ -54,7 +124,13 @@ def installed_geo_dirs(lib):
 
 
 def connection(lib, path):
-    """A read-only connection owned by this thread, reopened after install/remove/replacement."""
+    """Cache a read-only query handle per thread, opening SQLite only for the duration of a query."""
+    with _gate:
+        return _connection(lib, path)
+
+
+def _connection(lib, path):
+    lib = Path(lib).resolve()
     state = _state(lib)
     path = Path(path).resolve()
     sig = stamp(path)
@@ -66,8 +142,7 @@ def connection(lib, path):
     if sig is None:
         return None
     if db is None:
-        db = sqlite3.connect(ro_uri(path), uri=True, check_same_thread=False)
-        db.execute('PRAGMA query_only=ON')
+        db = _ReadOnly(lib, path)
         state.connections[path] = (sig, db)
     return db
 
@@ -92,6 +167,19 @@ def union_rows(dbs, sql, args=(), key=lambda row: row[0], later_sql=None):
     return out
 
 
+def _box(lib, unit):
+    state = _state(lib)
+    path = unit.unit / 'map-set.json'
+    sig = stamp(path)
+    if path not in state.boxes or state.boxes[path][0] != sig:
+        try:
+            box = json.loads(path.read_text(encoding='utf-8')).get('box')
+        except (OSError, ValueError, TypeError, AttributeError):
+            box = None
+        state.boxes[path] = (sig, box)
+    return state.boxes[path][1]
+
+
 def first_tile(lib, filename, z, x, y, column='png'):
     """First tile found, preferring units whose optional map-set box contains its centre."""
     lon = (x + .5) / 2 ** z * 360 - 180
@@ -99,7 +187,7 @@ def first_tile(lib, filename, z, x, y, column='png'):
 
     def preference(unit):
         try:
-            box = json.loads((unit.unit / 'map-set.json').read_text(encoding='utf-8')).get('box')
+            box = _box(lib, unit)
             return not (box and box[0] <= lon <= box[2] and box[1] <= lat <= box[3])
         except (OSError, ValueError, TypeError, IndexError):
             return True
