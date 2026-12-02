@@ -187,8 +187,8 @@ class MultiMapTest(unittest.TestCase):
         install.add_map(self.lib, 'RJ', self._src('RJ', b''))
         path = install.map_unit(self.lib, 'RJ') / 'derived/geo/national.sqlite'
         with ThreadPoolExecutor(1) as pool:
-            handle = pool.submit(map_sets.connection, self.lib, path).result()
-            self.assertEqual(pool.submit(lambda: handle.execute('SELECT 1').fetchone()).result(), (1,))
+            handle = pool.submit(map_sets.connection, self.lib, path).result(timeout=5)
+            self.assertEqual(pool.submit(lambda: handle.execute('SELECT 1').fetchone()).result(timeout=5), (1,))
             replace, rmtree = install.os.replace, install.shutil.rmtree
             checked = []
             def released():
@@ -203,9 +203,23 @@ class MultiMapTest(unittest.TestCase):
                 released()
                 return rmtree(target, *args, **kwargs)
             with mock.patch.object(install.os, 'replace', side_effect=move), mock.patch.object(install.shutil, 'rmtree', side_effect=delete):
-                install.remove_map(self.lib, 'RJ')
+                import threading
+                from concurrent.futures import Future
+                finished = Future()
+                def remove():
+                    try:
+                        finished.set_result(install.remove_map(self.lib, 'RJ'))
+                    except BaseException as error:
+                        finished.set_exception(error)
+                remover = threading.Thread(target=remove, daemon=True)
+                remover.start()
+                try:
+                    finished.result(timeout=5)
+                finally:
+                    remover.join(timeout=5)
+                self.assertFalse(remover.is_alive(), 'map removal deadlocked')
             self.assertGreaterEqual(len(checked), 2)
-            self.assertIsNone(pool.submit(map_sets.connection, self.lib, path).result())
+            self.assertIsNone(pool.submit(map_sets.connection, self.lib, path).result(timeout=5))
         self.assertFalse(path.exists())
         self.assertNotIn('RJ', install.map_dirs(self.lib))
 
