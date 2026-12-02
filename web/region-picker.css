@@ -27,7 +27,7 @@
 .rp-map .rp-shape{stroke:var(--bg);stroke-width:1;stroke-linejoin:round;cursor:pointer;vector-effect:non-scaling-stroke}
 .rp-map .rp-shape.available{fill:color-mix(in srgb,var(--accent) 16%,var(--paper))}
 .rp-map .rp-shape.selected{fill:var(--accent)}
-.rp-map .rp-shape.installed{fill:color-mix(in srgb,var(--brand2) 75%,var(--ink) 25%);stroke:var(--ink3)}
+.rp-map .rp-shape.installed{fill:color-mix(in srgb,var(--accent) 65%,var(--paper));stroke:var(--ink);stroke-width:2}
 .rp-map .rp-shape.unavailable{cursor:default;stroke:color-mix(in srgb,var(--ink3) 35%,var(--paper))}
 .rp-map .rp-shape[aria-disabled=false].unavailable{cursor:pointer}
 .rp-map .rp-shape.remove{stroke:var(--stop);stroke-width:1.5}
@@ -45,7 +45,7 @@
 .rp-legend span{display:inline-flex;align-items:center;gap:5px}
 .rp-legend i{display:inline-block;width:14px;height:12px;border:1px solid var(--line);border-radius:3px;background:color-mix(in srgb,var(--accent) 16%,var(--paper))}
 .rp-legend .selected{background:var(--accent);border-color:var(--accent)}
-.rp-legend .installed{background:var(--brand2);border-color:var(--ink3)}
+.rp-legend .installed{background:color-mix(in srgb,var(--accent) 65%,var(--paper));border:2px solid var(--ink)}
 .rp-legend .partial{background:repeating-linear-gradient(-45deg,var(--accent-soft) 0 3px,var(--accent) 3px 5px)}
 .rp-legend .unavailable{background:repeating-linear-gradient(-45deg,var(--sunk) 0 3px,var(--ink3) 3px 4px)}
 .rp-legend .remove{background:repeating-linear-gradient(-45deg,var(--stop-bg) 0 3px,var(--stop) 3px 5px);border-color:var(--stop)}
@@ -66,7 +66,7 @@
 .rp-name-label{display:block;font-weight:500;font-size:14px;cursor:pointer;overflow-wrap:anywhere}
 .rp-row small{display:block;font-size:11.5px;color:var(--ink2);margin-top:2px}
 .rp-row.selected,.rp-row.partial{border-color:color-mix(in srgb,var(--accent) 45%,var(--line));background:var(--accent-soft)}
-.rp-row.installed{border-inline-start:4px solid var(--brand2)}
+.rp-row.installed{border-inline-start:4px solid var(--accent);background:color-mix(in srgb,var(--accent) 18%,var(--paper))}
 .rp-row.remove{border-color:var(--stop);background:var(--stop-bg)}
 .rp-row.unavailable{background:var(--sunk);color:var(--ink3);padding-top:5px;padding-bottom:5px;min-height:34px}
 .rp-row.rp-highlight{outline:2px solid var(--focus);outline-offset:-1px}

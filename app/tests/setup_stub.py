@@ -15,7 +15,7 @@ import os
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 WEB = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'web')
 GB = 1000 ** 3
@@ -148,6 +148,7 @@ CHECK_S = 12           # seconds a repair's check of each item takes, long enoug
 class Stub:
     def __init__(self, name):
         self.name = name
+        self.requests = []
         s = copy.deepcopy(SCENARIOS[name])   # each reset starts clean
         self.s = s
         self.M = HOSTILE if s.get('manifest') == 'hostile' else MANIFEST
@@ -221,7 +222,8 @@ class Stub:
         return n
 
     def free(self):
-        return self.s['hardware']['disks'][0]['free_bytes'] if not self.folder.startswith('D:') else self.s['hardware']['disks'][1]['free_bytes']
+        matches = [d for d in self.s['hardware']['disks'] if self.folder.startswith(d['path'])]
+        return max(matches, key=lambda d: len(d['path']))['free_bytes']
 
     def start(self, body):
         pack, ai = body.get('pack'), bool(body.get('ai'))
@@ -399,6 +401,12 @@ class H(BaseHTTPRequestHandler):
             self.send_header('Location', '/ui/setup.html' + ('#manage' if SCENARIOS[name].get('mode') == 'manage' else ''))
             self.end_headers()
             return
+        if p == '/api/places':
+            query = parse_qs(u.query).get('q', [''])[0]
+            STUB.requests.append(('places', query))
+            places = {'Montgomery': {'name': 'Montgomery, Alabama', 'lat': '32.37', 'lon': '-86.30'},
+                      'Tallahassee': {'name': 'Tallahassee, Florida', 'lat': '30.44', 'lon': '-84.28'}}
+            return self.send(200, [places[query]] if query in places else [])
         if p == '/api/setup/state':
             return self.send(200, STUB.state())
         if p == '/api/setup/job':
@@ -407,7 +415,8 @@ class H(BaseHTTPRequestHandler):
         if p == '/api/setup/updates':
             return self.send(200, {'supported': True, 'notify': STUB.notify, 'available': None, 'checking': False})
         if p in ('/', ''):
-            return self.send(200, b'<!doctype html><title>Library</title><h1>The library would open here.</h1><p><a href="/ui/setup.html#manage">Library and local AI</a>', 'text/html')
+            with open(os.path.join(WEB, 'index.html'), 'rb') as fh:
+                return self.send(200, fh.read(), 'text/html')
         if p.startswith('/ui/'):
             f = os.path.normpath(os.path.join(WEB, p[4:]))
             if f.startswith(os.path.normpath(WEB)) and os.path.isfile(f):
@@ -423,6 +432,7 @@ class H(BaseHTTPRequestHandler):
         except ValueError:
             body = {}
         a = p.rsplit('/', 1)[-1]
+        STUB.requests.append((a, body))
         if a == 'start':
             r = STUB.start(body)
             return self.send(400 if r.get('error') else 200, r)

@@ -169,6 +169,27 @@ with the engine now started on the new folder. If an in-process switch proves fr
 with the same result for the person. Either way, an upgrade (for example Small to Medium) renames the old LastbookData to
 `LastbookData.old-<date>` only after the new one is complete and opens, and offers to delete the old one afterwards.
 
+## Region picker and map queue
+
+Setup and Settings load the bundled `web/regions.json` and `region-picker*.js/css` from `/ui/`.
+The picker supports mixed selections. Its optional `formatBytes` callback uses Setup's platform-specific size units.
+Map downloads opens the same management dialog as Settings' Downloaded maps.
+Changes wait for Apply. Removals are confirmed, then call `POST /api/setup/remove-map {map}` one at a time.
+Downloads use the existing queue: `POST /api/setup/start {map, address_id, folder}`, poll the job,
+then `POST /api/setup/finish-map {}` before starting the next map. No endpoint was added.
+
+A first-run library install still takes one map in its initial job. The remaining approved selections are saved
+in `lastbook.mapQueue`, scoped to the destination folder. Once that job is done, Open the library performs the
+normal library switch. The app returns to Map downloads and continues the queue against the now-open library.
+The Ready screen explains this step. Cancelling the initial install clears the saved queue.
+Medium retains its bundled California map. All needs no state selection; selecting a US state on All downloads
+only an available address index. Removing a map leaves separately installed address indexes alone.
+
+Along a route uses the existing offline `/api/places?q=...` result list, mapped to `{name, lat, lon}`.
+Before a library is installed, that finder may be unavailable; the picker reports that and manual selection still works.
+Picker messages and the new management wording currently use English defaults. Existing translated setup text
+and the localization script order are unchanged.
+
 ## State maps (added 2026-11-12)
 
 The owner wants setup to offer one US state's detailed map with any library: local streets, buildings, terrain,

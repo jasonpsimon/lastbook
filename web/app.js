@@ -7,6 +7,15 @@ const fileUrl = p => '/' + String(p || '').split('/').map(encodeURIComponent).jo
 const main = $('#main'), pageTop = $('#pageTop');
 const i18n = globalThis.LastbookI18n;
 const IN_WINDOW = location.protocol === 'lastbook:' || location.hostname === 'lastbook.invalid';   // the desktop app, not a browser over the server
+if (IN_WINDOW) {
+  try {
+    const queued = JSON.parse(localStorage.getItem('lastbook.mapQueue') || 'null');
+    if (queued?.folder && queued.ids?.some(id => !queued.completed?.includes(id)))
+      fetch('/api/setup/state').then(r => r.json()).then(s => {
+        if (s.current?.folder === queued.folder) location.replace('/ui/setup.html#manage-maps');
+      }).catch(() => {});
+  } catch { /* Invalid saved queues never start downloads. */ }
+}
 if (IN_WINDOW) $('#sideSettings').hidden = false;   // Library and local AI (web/setup.html) is in the desktop app only
 const CAN_CONTRIBUTE = IN_WINDOW && !document.documentElement.classList.contains('lb-embed');
 if (CAN_CONTRIBUTE) $('#sideContribute').hidden = false;

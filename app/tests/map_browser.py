@@ -103,30 +103,19 @@ class Map(ux_harness.LibraryTest):
         self.assertTrue([u for u in asked if '/api/map/tile/' in u] and [u for u in asked if '/api/map/crops/' in u], asked)
         self.assertEqual([u for u in asked if '?v=n1' not in u], [])
 
-    def test_switching_maps_requests_street_and_crop_tiles_for_the_new_version(self):
+    def test_all_installed_maps_are_listed_and_tiles_use_the_union_version(self):
         page = self.open()
-        active = 'us'
-        versions = {'us': BASE_ONLY['version'], 'CA': 'mCAn1'}
-
-        def maps(route):
-            nonlocal active
-            if route.request.method == 'POST':
-                active = route.request.post_data_json['active']
-            route.fulfill(json={'ok': True, 'active': active, 'maps': [{'name': name} for name in versions]})
-
-        page.route('**/api/maps', maps)
-        page.route('**/api/map/info', lambda r: r.fulfill(json={**BASE_ONLY, 'version': versions[active]}))
+        page.route('**/api/maps', lambda r: r.fulfill(json={
+            'ok': True, 'maps': [{'name': 'KS', 'label': 'Kansas'}, {'name': 'MO', 'label': 'Missouri'}]}))
+        page.route('**/api/map/info', lambda r: r.fulfill(json={**BASE_ONLY, 'version': 'maps-KS-MO'}))
         page.route('**/api/map/tile/**', lambda r: r.fulfill(json={'z': 8, 'layers': {}}))
         page.route('**/api/map/crops/**', lambda r: r.fulfill(status=204))
-        with page.expect_response('**/api/map/crops/**'):
-            page.evaluate('location.hash = "#/map?lat=37.77&lon=-122.42&z=8"')
-        expect(page.locator('input[name=mapact][value=us]')).to_be_checked()
-        original = view(page)
         with page.expect_request('**/api/map/tile/**') as street, page.expect_request('**/api/map/crops/**') as crops:
-            page.locator('input[name=mapact][value=CA]').check()
-        self.assertTrue(street.value.url.endswith('?v=mCAn1'), street.value.url)
-        self.assertTrue(crops.value.url.endswith('?v=mCAn1'), crops.value.url)
-        self.assertEqual(view(page), original)
+            page.evaluate('location.hash = "#/map?lat=39.1&lon=-94.6&z=8"')
+        expect(page.locator('#maplist')).to_contain_text('Detailed maps: Kansas, Missouri')
+        expect(page.locator('input[name=mapact]')).to_have_count(0)
+        self.assertTrue(street.value.url.endswith('?v=maps-KS-MO'), street.value.url)
+        self.assertTrue(crops.value.url.endswith('?v=maps-KS-MO'), crops.value.url)
 
     def test_the_map_draws_when_its_details_stall_and_asks_again_by_version(self):
         page = self.open()

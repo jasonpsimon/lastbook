@@ -37,6 +37,7 @@ for (const [level, id] of [['world',''], ['continent','north-america'], ['countr
   const height = Math.max(...points.map(p=>p[1])) - Math.min(...points.map(p=>p[1]));
   assert(width > 500 && height > 350, id + ' fills its canvas');
   if (id === 'north-america') {
+    assert(!layout.insets.some(i => i.id === 'UM'), 'North America has no empty Other islands inset');
     const canada=layout.shapes.find(s=>s.id==='CA').rings.flat();
     assert(Math.max(...canada.map(p=>p[0]))-Math.min(...canada.map(p=>p[0]))>400, 'Pacific outlying islands do not shrink North America');
   }

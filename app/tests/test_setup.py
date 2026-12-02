@@ -5236,10 +5236,10 @@ class SkipMap(unittest.TestCase):
         state = {'manifest': {'packs': [{'id': 'small', 'map': None}, {'id': 'medium', 'map': None}, {'id': 'all', 'map': None}],
                               'maps': [{'id': 'CA', 'title': 'California', 'kind': 'state'}], 'address_indexes': [{'id': 'CA', 'available': True}]},
                  'current': current}
-        script = (f'const S = {json.dumps(state)};\nconst choice = {json.dumps({"pack": pack, "ai": False, "map": picked})};\n' + helpers +
+        script = (f'const S = {json.dumps(state)};\nlet selectedMaps = null;\nconst choice = {json.dumps({"pack": pack, "ai": False, "map": picked})};\n' + helpers +
                   '\nconsole.log(JSON.stringify({offered: canSkipMap(), skipped: skippedMap(), missing: mapMissing(), state: selectedRegion(),'
                   ' map: mapAdds() ? mapAdds().id : null, address: addressAdds() ? addressAdds().id : null}))')
-        run = subprocess.run(['node', '-e', script], text=True, capture_output=True, check=True)
+        run = subprocess.run(['node', '-e', script], text=True, encoding='utf-8', capture_output=True, check=True)
         return json.loads(run.stdout)
 
     def run_switch(self, from_pack, to_pack, picked):
@@ -5249,11 +5249,11 @@ class SkipMap(unittest.TestCase):
         state = {'manifest': {'packs': [{'id': 'small', 'map': None}, {'id': 'medium', 'map': None}, {'id': 'all', 'map': None}],
                               'maps': [{'id': 'CA', 'title': 'California', 'kind': 'state'}], 'address_indexes': [{'id': 'CA', 'available': True}]},
                  'current': None}
-        script = (f'const S = {json.dumps(state)};\nconst choice = {json.dumps({"pack": from_pack, "ai": False, "map": picked})};\n' + helpers +
+        script = (f'const S = {json.dumps(state)};\nlet selectedMaps = null;\nconst choice = {json.dumps({"pack": from_pack, "ai": False, "map": picked})};\n' + helpers +
                   f'\nsetPack({json.dumps(to_pack)});' +
                   '\nconsole.log(JSON.stringify({kept: choice.map, offered: canSkipMap(), skipped: skippedMap(), missing: mapMissing(), state: selectedRegion(),'
                   ' map: mapAdds() ? mapAdds().id : null, address: addressAdds() ? addressAdds().id : null}))')
-        run = subprocess.run(['node', '-e', script], text=True, capture_output=True, check=True)
+        run = subprocess.run(['node', '-e', script], text=True, encoding='utf-8', capture_output=True, check=True)
         return json.loads(run.stdout)
 
     def test_small_without_a_map(self):
@@ -5277,9 +5277,9 @@ class SkipMap(unittest.TestCase):
         self.assertEqual(self.run_switch('all', 'small', 'none'),
                          {'kept': None, 'offered': True, 'skipped': False, 'missing': True, 'state': '', 'map': None, 'address': None})
 
-    def test_switching_from_small_to_all_drops_the_skip(self):   # "no local map" must not become "no address search" by itself
+    def test_switching_from_small_to_all_needs_no_state(self):   # All needs no state map or address search.
         self.assertEqual(self.run_switch('small', 'all', 'none'),
-                         {'kept': None, 'offered': True, 'skipped': False, 'missing': True, 'state': '', 'map': None, 'address': None})
+                         {'kept': None, 'offered': True, 'skipped': False, 'missing': False, 'state': '', 'map': None, 'address': None})
 
     def test_switching_to_medium_drops_the_skip(self):   # the drop is harmless there: Medium resolves California either way
         self.assertEqual(self.run_switch('small', 'medium', 'none'),

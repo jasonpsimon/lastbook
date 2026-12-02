@@ -92,7 +92,7 @@
     const insets=[];
     const usa=level==='country'&&id==='US', north=level==='continent'&&id==='north-america';
     const insetIds=['US-AK','US-HI','US-PR'].filter(k=>data.regions[k]&&(usa||north));
-    if (north&&places.UM) insetIds.push('UM');
+    // The tiny outlying atolls are not legible here. Do not draw an empty inset frame.
     let main=shapes;
     if (usa) main=shapes.filter(s=>!insetIds.includes(s.id));
     if (north) main=shapes.filter(s=>s.id!=='UM').map(s=>s.id==='US'?{...s,rings:s.rings.filter(r=>{

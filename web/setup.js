@@ -76,6 +76,8 @@
   let cloudPolls = 0, cloudT = null, cloudFor = '';   // one timer for the open library (cloudFor), at most CLOUD_POLLS asks
   let choice = { pack: null, ai: false, map: null, region: null, country: null };   // map: the selected area, or 'none' to skip
   let mapOnly = false;
+  let regionData = null, regionLoad = null, regionPicker = null, pickerVersion = 0;
+  let selectedMaps = null, pickerState = null, applyingMaps = false;
   let mapCart = [];
   let mapQueue = null;
   let mapPollT = 0;
@@ -156,7 +158,7 @@
   const mapNow = () => { const c = cur() || {}; return choice.pack && choice.pack !== c.pack ? packMap(choice.pack) : c.map === 'base' ? null : c.map || packMap(c.pack) };
   const canSkipMap = () => { const n = mapNow(); return !n || n === 'us' };   // Small carries no state map, All carries every one; Medium carries its own
   const skippedMap = () => choice.map === 'none' && canSkipMap();   // the person chose no local map; add one later from Settings
-  const setPack = id => { if (id !== choice.pack && choice.map === 'none') choice.map = null; choice.pack = id };   // 'none' means something different per pack, so a switch drops it and the person chooses again
+  const setPack = id => { if (id !== choice.pack) { if (choice.map === 'none') choice.map = null; if (!selectedMaps?.length) selectedMaps = null } choice.pack = id };   // 'none' means something different per pack, so a switch drops it and the person chooses again
   const selectedRegion = () => {
     if (skippedMap()) return '';
     if (choice.map !== null && choice.map !== 'none') return choice.map;
@@ -172,10 +174,9 @@
   const mapGeometryNeedsDownload = id => !regionIncluded(id, mapNow(), maps()) || !!installedMap(id)?.update_available;
   const mapChoiceNeedsDownload = id => mapGeometryNeedsDownload(id) || addressNeedsDownload(id);
   const addressAdds = () => { const a = addressById(selectedRegion()); return a && a.available !== false && !((cur() || {}).address_indexes || []).includes(a.id) ? a : null };
-  const mapMissing = () => !selectedRegion() && !skippedMap();
+  const pickedMaps = () => selectedMaps ?? (selectedRegion() ? [selectedRegion()] : []);
+  const mapMissing = () => !pickedMaps().length && !skippedMap() && mapNow() !== 'us';
   const mapAdds = () => choice.map && choice.map !== 'none' && mapNeedsDownload(choice.map) && (installedMap(choice.map) || !regionIncluded(choice.map, mapNow(), maps())) ? mapById(choice.map) : null;
-  const mapSwitches = () => !mapOnly && !!cur() && !!selectedRegion() && selectedRegion() !== cur().map &&
-    !!installedMap(selectedRegion()) && !mapAdds();
   function mapSidebar(c) {
     const items = c.installed_address_indexes || [];
     const countries = new Map();
@@ -195,30 +196,61 @@
         ${areas.length ? `<div class="s-map-country-areas" id="countryMaps${index}"${expanded ? '' : ' hidden'}>${areas.map(m => `<div class="s-map-installed-item"><div class="s-map-item-title"><span class="s-map-item-meta"><span class="s-map-item-name">${esc(m.title)}</span><small>${esc(size(m.bytes))}</small></span>${deleteButton(m)}</div></div>`).join('')}</div>` : ''}</section>`;
     };
     return `<aside class="s-map-sidebar" aria-labelledby="downloadedMapsTitle"><div class="s-map-sidebar-head"><h2 id="downloadedMapsTitle">Downloaded maps</h2><button class="s-map-add" id="mapCh" aria-label="Download another map" title="Download another map">${ico('plus')}</button></div>
+      ${(c.installed_maps || []).map(m => `<div class="s-map-installed-item"><b>${esc(m.title || mapName(m.id))}</b><small>${esc(size(m.bytes))} · ${m.included ? 'Bundled with library' : 'Installed'}</small></div>`).join('')}
       ${items.length ? `<div class="s-map-installed">${[...countries].sort((a, b) => a[0].localeCompare(b[0])).map(countryGroup).join('')}</div>` : '<p class="s-hint">No address searches installed yet.</p>'}</aside>`;
   }
   function openMapChooser(c, id = null) {
-    mapOnly = true;
-    choice.pack = c.pack; choice.ai = !!c.model; choice.map = id;
-    choice.region = choice.country = null;
+    if ($('#mapDialog')) return;
     if (view === 'choose') go('manage');
+    mapOnly = true;
+    mapCart = id ? [id] : [];
+    choice.pack = c.pack; choice.ai = !!c.model; choice.map = null;
     main.insertAdjacentHTML('beforeend', `<dialog class="s-map-dialog" id="mapDialog" aria-labelledby="mapDialogTitle">
-      <div class="s-map-dialog-head"><h2 id="mapDialogTitle">Download a map</h2><button class="s-icon-close" id="closeMapDialog" aria-label="Close map download">${ico('x')}</button></div>
-      <section id="mapBox" class="s-map-panel" aria-label="Your local map"></section>
+      <div class="s-map-dialog-head"><h2 id="mapDialogTitle">Map downloads</h2><button class="s-icon-close" id="closeMapDialog" aria-label="Close map downloads">${ico('x')}</button></div>
+      <section id="mapBox" class="s-map-panel" aria-label="Your offline maps"></section>
       <section id="mapCart" class="s-map-cart" aria-live="polite"></section></dialog>`);
-    mapSection();
     const dialog = $('#mapDialog');
-    const closePickers = event => dialog.querySelectorAll('.s-picker[open]').forEach(p => {
-      if (!event || !p.contains(event.target)) p.open = false;
-    });
-    document.addEventListener('pointerdown', closePickers);
-    dialog.addEventListener('scroll', event => { if (event.target === dialog) closePickers() });
-    const close = () => { document.removeEventListener('pointerdown', closePickers); mapOnly = false; dialog.remove() };
-    dialog.addEventListener('close', close, { once: true });
-    $('#closeMapDialog').onclick = () => dialog.close();
+    dialog.addEventListener('cancel', event => { if (applyingMaps) event.preventDefault() });
+    dialog.addEventListener('close', () => {
+      pickerVersion++; regionPicker?.destroy(); regionPicker = null;
+      mapOnly = false; mapCart = []; pickerState = null; dialog.remove(); $('#mapCh')?.focus();
+    }, { once: true });
+    $('#closeMapDialog').onclick = () => { if (!applyingMaps) dialog.close() };
     dialog.showModal();
-    $('#regionSel')?.focus();
-    if (mapQueue) pollMapQueue();
+    mapSection();
+    if (mapQueue) { renderMapCart(); pollMapQueue() }
+  }
+  async function applyMapChanges(confirmed = false) {
+    if (applyingMaps || mapQueue?.current || !pickerState || (!pickerState.add.length && !pickerState.remove.length)) return;
+    if (pickerState.add.length && !pickerState.fits) return;
+    const remove = [...pickerState.remove], add = [...pickerState.add];
+    if (remove.length && !confirmed) {
+      main.insertAdjacentHTML('beforeend', `<dialog class="s-map-delete-dialog" id="confirmMapChanges" aria-labelledby="deleteMapTitle">
+        <h2 id="deleteMapTitle">Remove downloaded maps?</h2>
+        <p>These maps will be removed from this device: ${remove.map(id => esc(mapName(id))).join(', ')}.</p>
+        <p>Your library and other maps stay. You can download these maps again later.</p>
+        ${add.length ? `<p>Then download: ${add.map(id => esc(mapName(id))).join(', ')}.</p>` : ''}
+        <div class="s-map-delete-actions"><button class="btn plain" id="keepMaps">Keep</button><button class="btn danger" id="removeMaps">Remove and apply</button></div></dialog>`);
+      const dialog = $('#confirmMapChanges');
+      dialog.addEventListener('close', () => { dialog.remove(); $('#mapDownloadAll')?.focus() }, {once: true});
+      $('#keepMaps').onclick = () => dialog.close();
+      $('#removeMaps').onclick = () => { dialog.close(); applyMapChanges(true) };
+      dialog.showModal(); $('#keepMaps').focus(); return;
+    }
+    applyingMaps = true; renderMapCart();
+    try {
+      for (const id of remove) {
+        const result = await call('remove-map', {map: id});
+        if (!result || result.error) throw new Error(errText(result?.error) || 'The map could not be removed.');
+        S = await call('state'); // Read the registry back before starting another change.
+      }
+      refreshMapSidebar();
+      regionPicker?.set({installed: (cur()?.installed_maps || []).map(m => m.id), selected: add});
+      mapCart = add;
+      if (add.length) startMapQueue();
+      else { await mapSection(); $('#mapHint').textContent = 'The selected maps were removed.'; live.textContent = 'Maps removed.' }
+    } catch (e) { $('#mapHint').textContent = e.message }
+    finally { applyingMaps = false; renderMapCart() }
   }
   const mapDownloadBytes = id => {
     return (mapGeometryNeedsDownload(id) ? packDl(mapById(id)) : 0)
@@ -248,13 +280,6 @@
       }
     } catch { /* An invalid saved cart cannot start a download. */ }
   }
-  function addMapToCart() {
-    const id = selectedRegion();
-    if (!mapById(id) || !mapChoiceNeedsDownload(id) || mapCart.includes(id) || mapQueue?.ids.includes(id)) return;
-    if (mapQueue && !mapQueue.current && !mapQueue.error) mapQueue = null;
-    mapCart.push(id);
-    renderMapCart();
-  }
   function mapProgress(id) {
     if (mapQueue.completed.includes(id)) return 100;
     if (mapQueue.current !== id) return 0;
@@ -271,17 +296,10 @@
     return Math.min(done < total ? 99 : 100, Math.round(done / Math.max(1, total) * 100));
   }
   function renderMapCart() {
-    const button = $('#mapStart'), box = $('#mapCart');
-    if (!button || !box) return;
-    const id = selectedRegion(), selected = mapById(id);
-    const installed = selected && !mapChoiceNeedsDownload(id);
-    const queued = mapCart.includes(id) || mapQueue?.ids.includes(id);
-    button.disabled = !selected || (selected.available === false && mapGeometryNeedsDownload(id)) || installed || queued || !!mapQueue?.current;
-    button.textContent = !selected ? 'Choose a map area' : installed ? 'Already downloaded' : queued ? 'Added to list'
-      : mapQueue?.current ? 'Download in progress' : selected.available === false && mapGeometryNeedsDownload(id) ? 'Coming later'
-        : installedMap(id)?.update_available ? 'Add update to list' : !mapGeometryNeedsDownload(id) ? 'Add address search to list' : 'Add map to list';
-    const queueFinished = mapQueue && !mapQueue.current && !mapQueue.error && mapQueue.completed.length === mapQueue.ids.length;
-    $('#mapBox .s-map-detail').hidden = !!mapQueue && !(queueFinished && !mapQueue.ids.includes(id));
+    const box = $('#mapCart');
+    if (!box) return;
+    const picker = $('#regionPicker');
+    if (picker) picker.inert = applyingMaps || !!mapQueue?.current || !!mapQueue?.error;
     const ids = mapQueue?.ids || mapCart;
     const key = `${mapQueue ? 'queue' : 'cart'}:${ids.join(',')}`;
     if (box.dataset.cartKey !== key) {
@@ -292,9 +310,16 @@
           ${mapQueue ? '<span class="s-map-cart-status"></span>' : `<button class="s-icon-close" data-cart-remove="${esc(mapId)}" aria-label="Remove ${esc(mp.title)} from list">${ico('x')}</button>`}</div>
           ${mapQueue ? `<div class="s-map-cart-bar" role="progressbar" aria-label="${esc(mp.title)} download" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i style="width:0%"></i></div>` : ''}</div>`;
       }).join('')}<div class="s-map-cart-action"></div>` : '';
-      box.querySelectorAll('[data-cart-remove]').forEach(b => b.onclick = () => { mapCart = mapCart.filter(x => x !== b.dataset.cartRemove); renderMapCart() });
+      box.querySelectorAll('[data-cart-remove]').forEach(b => b.onclick = () => { regionPicker?.set({selected: mapCart.filter(x => x !== b.dataset.cartRemove)}) });
     }
-    if (!ids.length) return;
+    if (!mapQueue) {
+      box.innerHTML = '<div class="s-map-cart-action"><button class="btn" id="mapDownloadAll">Apply changes</button></div>';
+      box.dataset.cartKey = '';
+      const apply = $('#mapDownloadAll');
+      apply.disabled = applyingMaps || !(mapCart.length || pickerState?.remove.length) || (mapCart.length > 0 && !pickerState?.fits);
+      apply.onclick = () => applyMapChanges();
+      return;
+    }
     const total = mapQueue ? mapQueue.ids.reduce((n, mapId) => n + mapQueue.bytes[mapId], 0) : mapCart.reduce((n, mapId) => n + mapDownloadBytes(mapId), 0);
     const overall = mapQueue && total ? Math.round(mapQueue.ids.reduce((n, mapId) => n + mapQueue.bytes[mapId] * mapProgress(mapId) / 100, 0) / total * 100) : 0;
     box.querySelector('.s-map-cart-head h3').textContent = mapQueue?.stopping ? 'Cancelling downloads' : mapQueue?.current ? 'Downloading' : mapQueue ? 'Downloads complete' : 'Downloads to start';
@@ -390,20 +415,7 @@
     catch (e) { if (mapQueue === queue && !queue.stopping) { queue.error = `The map was installed, but Settings could not refresh: ${e.message}`; renderMapCart() } return result }
     if (mapQueue !== queue) return result;
     refreshMapSidebar();
-    if ($('#mapDialog')) {
-      if (!mapChoiceNeedsDownload(id) && selectedRegion() === id) {
-        const hint = $('#mapHint');
-        if (hint) hint.textContent = 'Your map and available address index are already included.';
-      }
-      if (!mapChoiceNeedsDownload(id)) {
-        const option = [...main.querySelectorAll('[data-pick="map"]')].find(button => button.value === id);
-        if (option) {
-          const title = mapById(id).title;
-          option.setAttribute('aria-label', `${title} — Installed`);
-          option.innerHTML = `${esc(title)} <small>— Installed</small>`;
-        }
-      }
-    }
+    if ($('#mapDialog')) await mapSection();
     if (queue.stopping) return result;
     await nextMapDownload();
     return result;
@@ -558,15 +570,7 @@
     });
     main.querySelectorAll('[data-address-ask]').forEach(b => b.onclick = () => confirmAddressRemoval(b.dataset.addressAsk, b));
   }
-  function packSummary(p) {
-    const text = p.summary || '';
-    if (!maps().length || skippedMap()) return text;
-    // The manifest describes the archive's bundled map; another chosen map is kept alongside it.
-    const region = selectedRegion();
-    if (p.id === 'medium') return text.replace(/\ba detailed map of California\b/, () => 'a detailed map of ' + (region ? mapName(region) : 'your region'));
-    return packMap(p.id) === 'us' && region && !isUSState(mapById(region))
-      ? `${text} Choosing ${mapName(region)} also installs the bundled US map.` : text;
-  }
+  const packSummary = p => p.summary || '';
   const packDl = p => p.download_bytes || (p.files || []).reduce((n, f) => n + (f.size || 0), 0);
   const SEP = WIN ? '\\' : '/', DATA = 'LastbookData';
   const asData = p => /[\\/]LastbookData[\\/]?$/i.test(p) ? p.replace(/[\\/]$/, '') : String(p).replace(/[\\/]$/, '') + SEP + DATA;
@@ -597,12 +601,19 @@
     }
     const m = model();
     if (choice.ai && m && !c.model && aiFits()) { const got = foundFor('model'); if (!got) { dl += m.size || 0; need += m.size || 0 } else need += m.size || 0 }
-    const mp = mapAdds();
-    if (mp) { const got = foundFor('map', mp.id); if (!got) dl += packDl(mp); need += (got ? 0 : packDl(mp)) + (mp.installed_bytes || 0) }
-    const a = mapOnly && installedMap(selectedRegion()) && !mapAdds() ? null : addressAdds();
-    if (a) { dl += packDl(a); need += packDl(a) + (a.installed_bytes || 0) }
-    if (need) need += 2 * 1000 ** 3;
-    return { dl, need };
+    // recommend.need_bytes includes the safety margin. Strip it before adding all chosen maps once.
+    const recommended = S.recommend?.need_bytes?.[choice.pack];
+    if (packNeedsInstall(p) && Number.isFinite(recommended) && !foundFor('pack', p.id))
+      need = Math.max(0, recommended - 2e9) + (choice.ai && m && !c.model && aiFits() ? m.size || 0 : 0);
+    const base = need;
+    for (const id of pickedMaps()) {
+      const mp = mapGeometryNeedsDownload(id) ? mapById(id) : null;
+      if (mp) { const got = foundFor('map', id); if (!got) dl += packDl(mp); need += (got ? 0 : packDl(mp)) + (Number(mp.installed_bytes) || 0) }
+      const a = addressNeedsDownload(id) ? addressById(id) : null;
+      if (a) { dl += packDl(a); need += packDl(a) + (a.installed_bytes || 0) }
+    }
+    if (need) need += 2e9;
+    return { dl, need, base };
   }
 
   async function load(bg) {
@@ -644,9 +655,9 @@
     $('#sBack').hidden = !cur();
     if (!bg) render(true);
     else if (!same) keepFocus(() => render(false));   // a background answer updates the screen without moving focus or scrolling
-    if (!bg && view === 'manage' && mapQueue) {
+    if (!bg && view === 'manage' && (mapQueue || location.hash === '#manage-maps')) {
       openMapChooser(cur());
-      if (!mapQueue.current) nextMapDownload();
+      if (mapQueue && !mapQueue.current) nextMapDownload();
     }
     askAgain();
   }
@@ -658,6 +669,7 @@
   /* ------------------------------------------------------------ views */
   function render(focus) {
     clearTimeout(pollT);
+    pickerVersion++; regionPicker?.destroy(); regionPicker = null;
     mapSidebarObserver?.disconnect();
     mapSidebarObserver = null;
     shapeKey = '';
@@ -743,7 +755,7 @@
       ${c ? '' : '<p class="s-hint" id="zipHint">A library zip is installed as it is, on its own. The local AI, a map and address search can be added after, from Library and local AI.</p>'}
       <p class="s-note" id="haveNote" hidden></p>${c ? `</div>${mapSidebar(c)}</div>` : ''}`;
     main.querySelectorAll('input[name=pack]').forEach(r => r.onchange = () => { setPack(r.value); shortfall = null; mapSection(); summary() });
-    const box = $('#aiBox'); if (box && !box.disabled) box.onchange = () => { choice.ai = box.checked; shortfall = null; summary() };
+    const box = $('#aiBox'); if (box && !box.disabled) box.onchange = () => { choice.ai = box.checked; shortfall = null; mapSection(); summary() };
     main.querySelectorAll('[data-use]').forEach(b => b.onclick = () => useFile((S.found || [])[+b.dataset.use].path, b));
     if (c) wireMapSidebar(c);
     if ($('#toManage')) $('#toManage').onclick = () => go('manage');
@@ -757,78 +769,73 @@
     renderServer();
     globalThis.LastbookI18n?.apply(main);
   }
-  /* Map geometry and address indexes are separate downloads, chosen by region. */
-  function mapSection() {
-    const box = $('#mapBox'), now = mapNow();
+  /* Outlines and scripts are bundled app files. No location service or online geocoder. */
+  async function offlinePlaces(query) {
+    const response = await fetch('/api/places?q=' + encodeURIComponent(query));
+    if (!response.ok) throw new Error('Offline place search is unavailable.');
+    const results = await response.json();
+    return results.map(p => ({ name: p.name || p.label, lat: Number(p.lat), lon: Number(p.lon) }));
+  }
+  function pickerMaps() {
+    const all = maps();
+    for (const installed of cur()?.installed_maps || []) if (!all.some(m => m.id === installed.id))
+      all.push({ ...installed, title: installed.title || installed.id, kind: 'region', available: false, installed_bytes: installed.bytes });
+    return all.map(m => {
+      const geometry = mapGeometryNeedsDownload(m.id), a = addressNeedsDownload(m.id) ? addressById(m.id) : null;
+      return { ...m, download_bytes: (geometry ? packDl(m) : 0) + (a ? packDl(a) : 0),
+        installed_bytes: mapOnly && installedMap(m.id) ? installedMap(m.id).bytes || 0 : (geometry ? Number(m.installed_bytes) || 0 : 0) + (a ? a.installed_bytes || 0 : 0) };
+    });
+  }
+  async function mapSection() {
+    const box = $('#mapBox');
     if (!box) return;
-    main.querySelectorAll('[data-pack-summary]').forEach(el => { el.textContent = packSummary(packById(el.dataset.packSummary)) });
-    const selected = selectedRegion(), allMaps = maps();
-    const option = m => {
-      const a = addressById(m.id), included = regionIncluded(m.id, now, allMaps) && !installedMap(m.id)?.update_available;
-      const off = !included && m.available === false;
-      const addressBytes = addressNeedsDownload(m.id) ? packDl(a) : 0;
-      const bytes = (included ? 0 : packDl(m)) + addressBytes;
-      const details = off ? 'coming later' : included && addressBytes ? `Installed map · ${size(addressBytes)} address search`
-        : included ? 'Installed' : bytes ? size(bytes) + ' download' : 'included';
-      return `<button type="button" data-pick="map" value="${esc(m.id)}" aria-label="${esc(m.title)} — ${details}"${off ? ' disabled' : ''}${selected === m.id ? ' aria-current="true"' : ''}>${esc(m.title)} <small>— ${details}</small></button>`;
-    };
-    const picker = (id, title, value, items, disabled = false) => `<div class="s-map-field"><div class="s-maplabel" id="${id}Label">${title}</div>
-      <details class="s-picker${disabled ? ' disabled' : ''}"${disabled ? ' inert' : ''}><summary id="${id}" aria-labelledby="${id}Label ${id}"${id === 'mapSel' ? ' aria-describedby="mapHint"' : ''}><span class="s-picker-value">${esc(value || 'Select a ' + title.toLowerCase())}</span></summary>
-        <div class="s-picker-list"${mapOnly ? ' popover="manual"' : ''}>${items}</div></details></div>`;
-    const location = locationOf(mapById(selected));
-    const region = choice.region || location?.region || '';
-    const country = choice.country || (region === location?.region ? location.country : '') || '';
-    const regions = [...new Set(allMaps.map(m => locationOf(m).region))].sort();
-    const countries = [...new Set(allMaps.filter(m => locationOf(m).region === region).map(m => locationOf(m).country))].sort();
-    const choices = allMaps.filter(m => { const place = locationOf(m); return place.region === region && place.country === country });
-    const sel = mapById(selected), a = addressAdds();
-    const mapIncluded = regionIncluded(selected, now, allMaps) && !installedMap(selected)?.update_available;
-    const bytes = (sel && !mapIncluded ? packDl(sel) : 0) + (a ? packDl(a) : 0);
-    const disk = (sel && !mapIncluded ? sel.installed_bytes || 0 : 0) + (a ? a.installed_bytes || 0 : 0);
-    const unavailable = selected && addresses().length && (!addressById(selected) || addressById(selected).available === false);
-    const addsToBundledUS = now === 'us' && sel && !isUSState(sel);
-    const additionNote = addsToBundledUS ? ' The US map bundled with All stays installed.' : '';
-    let hint = skippedMap() ? (now === 'us' ? 'No street-address search. You can add it later from Settings.' : 'No local map. You can add one later from Settings.') : !sel ? 'Choose an area to continue.' : bytes ? `${size(bytes)} download · ${size(disk)} on disk${mapIncluded && a ? '. Your map is already included; only the address index downloads.' : ''}${additionNote}` : 'Your map and available address index are already included.';
-    if (unavailable) hint = (bytes ? `${size(bytes)} download · ${size(disk)} on disk.` : 'Your map is already included.') + ` Street-address search is not available for this region yet.${additionNote}`;
-    box.innerHTML = `<h2>${ico('map')}Your local map</h2>
-      <p class="s-mapnote">Local streets, buildings, water and places to get help. Available offline.</p>
-      ${now === 'us' ? `<p class="s-mapnote">All includes every US state map. Choose a state for offline street-address search.${regions.length === 1 ? ' Other regions will appear when published.' : ' Choose another country for its local map.'}</p>` : ''}
-      <div class="${mapOnly ? 's-map-fields' : 's-map-fields s-map-fields-stacked'}">${picker('regionSel', 'Region', region, regions.map(x => `<button type="button" data-pick="region" value="${esc(x)}" aria-label="${esc(x)}"${region === x ? ' aria-current="true"' : ''}>${esc(x)}</button>`).join(''))}
-      ${picker('countrySel', 'Country', country, countries.map(x => `<button type="button" data-pick="country" value="${esc(x)}" aria-label="${esc(x)}"${country === x ? ' aria-current="true"' : ''}>${esc(x)}</button>`).join(''), !region)}
-      ${picker('mapSel', 'Map area', sel?.title || '', choices.map(option).join(''), !country)}</div>
-      ${mapOnly ? `<div class="s-map-detail"><p class="s-hint" id="mapHint">${hint}</p><button class="btn s-map-download" id="mapStart"></button></div>` : `${canSkipMap() ? `<button type="button" class="s-link" id="skipMap" aria-pressed="${skippedMap()}">${now === 'us' ? 'No street-address search' : 'No local map'} — skip for now</button>` : ''}
-      <p class="s-hint" id="mapHint">${hint}</p>`}`;
+    const version = ++pickerVersion;
+    regionPicker?.destroy(); regionPicker = null; pickerState = null;
+    const now = mapNow();
+    box.innerHTML = `<h2>${ico('map')}${mapOnly ? 'Choose maps' : 'Your offline maps'}</h2>
+      <p class="s-mapnote">Choose any mix of places. Every installed map is shown together.</p>
+      ${now === 'us' ? '<p class="s-mapnote">All includes every US state map. Select states only for their available street-address search, or add maps from other countries.</p>' : choice.pack === 'medium' ? '<p class="s-mapnote">Medium includes California. Other maps are added alongside it.</p>' : ''}
+      <div id="regionPicker"><p role="status">Loading the offline map…</p></div>
+      ${!mapOnly && canSkipMap() ? `<button type="button" class="s-link" id="skipMap" aria-pressed="${skippedMap()}">${now === 'us' ? 'No street-address search' : 'No local map'} — skip for now</button>` : ''}
+      <p class="s-hint" id="mapHint" role="status"></p>`;
     if ($('#skipMap')) $('#skipMap').onclick = () => {
-      choice.map = skippedMap() ? null : 'none';
-      shortfall = null;
-      mapSection();
-      summary();
-      $('#skipMap').focus();
+      choice.map = skippedMap() ? null : 'none'; selectedMaps = [];
+      shortfall = null; regionPicker?.set({ selected: [] }); summary();
+      $('#skipMap').setAttribute('aria-pressed', String(skippedMap()));
     };
-    if (mapOnly) { $('#mapStart').onclick = addMapToCart; renderMapCart() }
-    box.querySelectorAll('.s-picker').forEach(p => p.ontoggle = () => {
-      const list = p.querySelector('.s-picker-list');
-      if (!p.open) { if (mapOnly && list.matches(':popover-open')) list.hidePopover(); return }
-      box.querySelectorAll('.s-picker').forEach(other => { if (other !== p) other.open = false });
-      if (!mapOnly) return;
-      list.showPopover();
-      const anchor = p.querySelector('summary').getBoundingClientRect();
-      const below = innerHeight - anchor.bottom - 12, above = anchor.top - 12;
-      const opensAbove = below < Math.min(list.scrollHeight, 180) && above > below;
-      const room = opensAbove ? above : below;
-      const height = Math.max(40, Math.min(260, room));
-      list.style.maxHeight = `${height}px`;
-      list.style.width = `${anchor.width}px`;
-      list.style.left = `${Math.max(8, Math.min(anchor.left, innerWidth - anchor.width - 8))}px`;
-      list.style.top = `${opensAbove ? anchor.top - Math.min(list.scrollHeight, height) - 4 : anchor.bottom + 4}px`;
-    });
-    box.querySelectorAll('[data-pick]').forEach(b => b.onclick = () => {
-      if (b.dataset.pick === 'region') { choice.region = b.value; choice.country = ''; choice.map = '' }
-      else if (b.dataset.pick === 'country') { choice.region = region; choice.country = b.value; choice.map = '' }
-      else { choice.region = region; choice.country = country; choice.map = b.value }
-      shortfall = null; mapSection(); if (!mapOnly) summary();
-      $(b.dataset.pick === 'region' ? '#countrySel' : '#mapSel')?.focus();
-    });
+    try {
+      if (!regionData) {
+        if (!regionLoad) regionLoad = fetch('/ui/regions.json?v=1').then(r => { if (!r.ok) throw new Error(); return r.json() }).catch(e => { regionLoad = null; throw e });
+        regionData = await regionLoad;
+      }
+      if (version !== pickerVersion || !box.isConnected) return;
+      const base = mapOnly ? 0 : plan().base;
+      regionPicker = RegionPicker.mount($('#regionPicker'), {
+        regions: regionData, maps: pickerMaps(), mode: mapOnly ? 'manage' : 'setup',
+        installed: mapOnly ? (cur()?.installed_maps || []).map(m => m.id) : [],
+        selected: mapOnly ? mapCart : pickedMaps(), freeBytes: diskFor(folder)?.free_bytes,
+        baseNeedBytes: base, marginBytes: 2e9, geocode: offlinePlaces,
+        formatBytes: bytes => (bytes < 0 ? '−' : '') + (bytes === 0 ? '0 B' : size(Math.abs(bytes))),
+        // The app's translated preview does not yet include picker messages. Use the component's English defaults.
+        onChange: state => {
+          pickerState = state; shortfall = null;
+          if (mapOnly) {
+            if (mapQueue && !mapQueue.current && !mapQueue.error && mapQueue.completed.length === mapQueue.ids.length && (state.add.length || state.remove.length)) mapQueue = null;
+            mapCart = state.add; renderMapCart();
+          }
+          else {
+            selectedMaps = state.add;
+            if (state.add.length) choice.map = state.add[0];
+            else if (choice.map !== 'none') choice.map = null;
+            summary();
+          }
+        }
+      });
+      if (!mapOnly) summary();
+    } catch {
+      if (version !== pickerVersion) return;
+      $('#regionPicker').innerHTML = '<p role="alert">The offline outlines could not load. Reopen Lastbook and try again.</p>';
+    }
   }
   function summary() {
     const { dl, need } = plan(), d = diskFor(folder), free = d ? d.free_bytes : null;
@@ -842,11 +849,12 @@
       ${short ? `<p class="s-short">${ico('warn')}<span>Not enough room: this needs ${size(short.need_bytes)}, and ${esc(diskName(d))} has ${size(short.free_bytes)} free. Pick a smaller library or another folder.</span></p>` : ''}
       ${folderRow()}`
       : `<p class="s-nothing">${c ? 'This is what you have now.' : 'Pick a library.'}</p>${c ? '' : folderRow()}`;
-    const b = $(mapOnly ? '#mapStart' : '#start');
-    b.disabled = (!need && !mapSwitches()) || !!short || mapMissing();
+    const b = $('#start');
+    if (!b) return;
+    b.disabled = !need || !!short || mapMissing() || !regionPicker;
     const newPack = c && packNeedsInstall(packById(choice.pack)), newAi = c && choice.ai && !c.model, newMap = c && mapAdds(), newAddresses = c && (!mapOnly || newMap) && addressAdds();
     const parts = [newPack && packById(choice.pack).title, newAi && 'the local AI', newMap && `the ${newMap.title} map`, newAddresses && !newMap && 'offline address search'].filter(Boolean);
-    b.textContent = mapMissing() ? 'Choose a map area to continue' : mapOnly && mapAdds() ? installedMap(selectedRegion()) ? 'Update map' : 'Download this map' : mapOnly && !need ? 'Already downloaded' : !c ? 'Download and install' : parts.length ? 'Get ' + parts.join(parts.length > 2 ? ', ' : ' and ').replace(/, ([^,]*)$/, ' and $1') : mapSwitches() ? 'Show selected map' : 'Nothing to add';
+    b.textContent = mapMissing() ? 'Choose a map area to continue' : mapOnly && mapAdds() ? installedMap(selectedRegion()) ? 'Update map' : 'Download this map' : mapOnly && !need ? 'Already downloaded' : !c ? 'Download and install' : parts.length ? 'Get ' + parts.join(parts.length > 2 ? ', ' : ' and ').replace(/, ([^,]*)$/, ' and $1') : 'Nothing to add';
     if (newPack && choice.pack === c.pack && !mapMissing()) b.textContent = 'Download and install update';
     const ch = $('#chFolder'); if (ch) ch.onclick = pickFolder;
   }
@@ -862,7 +870,7 @@
         shortfall = null;
         const pc = main.querySelector('.s-pc'); if (pc) pc.outerHTML = computer();
       }
-      summary();
+      mapSection(); summary();
     } catch { b.disabled = false; b.textContent = 'Can’t change here' }
   }
   async function haveLibrary(files, btn, only) {
@@ -899,17 +907,18 @@
     }
   }
   async function start() {
-    if (mapMissing()) { $('#mapSel')?.focus(); return }
-    const b = $(mapOnly ? '#mapStart' : '#start'); b.disabled = true;
-    if (mapSwitches()) {
-      const selected = await call('activate-map', { map: selectedRegion() }).catch(e => ({ error: e.message }));
-      if (!selected || selected.error) { b.disabled = false; const n = $('#haveNote'); n.hidden = false; n.textContent = selected?.error || 'The map could not be selected. Try again.'; return }
-      S = await call('state').catch(() => S);
-      if (!plan().need) { go('manage'); return }
-    }
-    const r = await call('start', { pack: packNeedsInstall(packById(choice.pack)) ? choice.pack : null, ai: !!choice.ai && aiFits() && !(cur() || {}).model, map: mapAdds() ? choice.map : null, address_id: addressById(selectedRegion())?.available !== false && addressById(selectedRegion()) ? selectedRegion() : null, folder }).catch(e => ({ error: e.message }));
+    if (mapMissing() || !regionPicker || !plan().need) { $('#regionPicker input[type=search]')?.focus(); return }
+    const b = $('#start'); b.disabled = true;
+    const ids = pickedMaps().filter(mapChoiceNeedsDownload), first = ids[0];
+    const r = await call('start', { pack: packNeedsInstall(packById(choice.pack)) ? choice.pack : null,
+      ai: !!choice.ai && aiFits() && !cur()?.model, map: first && mapGeometryNeedsDownload(first) ? first : null,
+      address_id: first && addressNeedsDownload(first) ? first : null, folder }).catch(e => ({ error: e.message }));
     if (r && r.need_bytes) { shortfall = r; summary(); return }
     if (!r || r.error) { b.disabled = false; const n = $('#haveNote'); n.hidden = false; n.textContent = (r && r.error) || 'Setup could not start.'; return }
+    if (ids.length > 1) {
+      mapQueue = { folder, ids, bytes: Object.fromEntries(ids.map(id => [id, mapDownloadBytes(id)])), completed: [], current: first, error: '' };
+    } else mapQueue = null;
+    saveMapQueue();
     S.job = r; mapOnly = false; go('job'); poll();
   }
 
@@ -1310,6 +1319,7 @@
   function wasStopping(j) { return shapeKey === 'stopping' && j && !j.stopping && j.state === 'failed' && errCode(j.error) === 'cancelled' }
   /* back to Setup once the cancelled work has stopped */
   async function cancelled() {
+    mapQueue = null; saveMapQueue();
     const was = S.job && S.job.copy, wasCheck = S.job && S.job.check;
     S = await call('state').catch(() => S); S.job = null; go(cur() ? 'manage' : 'choose');
     live.textContent = wasCheck ? 'The check was stopped. Nothing was changed.' : was ? 'The copy was stopped. What was copied is on the drive.' : 'The download was cancelled.';
@@ -1337,6 +1347,7 @@
     const got = j.items.filter(i => i.id !== 'repair' && i.id !== 'library').map(i => esc(itemTitle(i))).join(', ').replace(/, ([^,]*)$/, ' and $1');
     main.innerHTML = `<div class="s-done">${ico('ok', 's-big')}<h1>${unsure ? 'Checked' : checked ? 'All good' : fixed ? 'Repaired' : 'Ready'}</h1>
       <p class="lead">${unsure ? 'The library was checked and is complete. Anything that was damaged was downloaded again.' : checked ? 'The library was checked and is complete.' : fixed ? repairedWords(r || {}) : got ? `Installed: ${got}.` : j.items.some(i => i.id === 'library') ? 'The library you chose is ready to open.' : 'The library is installed.'}</p>
+      ${mapQueue ? '<p class="s-note">Open the library to continue downloading the remaining selected maps. The list is saved on this device.</p>' : ''}
       <button class="btn big" id="open">Open the library</button><p class="s-note" id="openNote" hidden></p></div>`;
     live.textContent = checked ? 'The library was checked.' : fixed ? 'Repaired. Ready to open.' : 'Installed. Ready to open.';
     $('#open').onclick = async () => {

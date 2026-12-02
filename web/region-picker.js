@@ -27,7 +27,7 @@
       const text = translated == null || translated === key ? words[key] || key : translated;
       return String(text).replace(/\{(\w+)\}/g, (_, k) => vars[k] ?? '');
     };
-    const size = b => { const n = Math.abs(b); return (b < 0 ? '−' : '') + (n >= 1e9 ? (n / 1e9).toFixed(1) + ' GB' : n >= 1e6 ? (n / 1e6).toFixed(1) + ' MB' : Math.round(n) + ' B') };
+    const size = b => { if (opts.formatBytes) return opts.formatBytes(b); const n = Math.abs(b); return (b < 0 ? '−' : '') + (n >= 1e9 ? (n / 1e9).toFixed(1) + ' GB' : n >= 1e6 ? (n / 1e6).toFixed(1) + ' MB' : Math.round(n) + ' B') };
     const continents = Object.fromEntries(data.continents.map(c => [c.id, c]));
     const mapCache = new Map();
     let level = 'world', continent = '', country = '', highlight = '', message = '', destroyed = false;
@@ -89,7 +89,7 @@
     function drawList() {
       const body=q('.rp-list-body'), scroll=body.scrollTop;
       const ids=model.listIds(level,viewId());
-      if (level==='country') ids.sort((a,b)=>Number(model.actionable(b))-Number(model.actionable(a)) || model.places[a].name.localeCompare(model.places[b].name));
+      if (level==='country') ids.sort((a,b)=>Number(model.isInstalled(b))-Number(model.isInstalled(a)) || Number(model.actionable(b))-Number(model.actionable(a)) || model.places[a].name.localeCompare(model.places[b].name));
       let html=ids.map(id=>row(id,level==='country'&&id===country&&data.countries[country].children?.length?t('whole'):null)).join('');
       if (level==='world') {
         const groups=[...new Set(Object.values(model.extras).filter(p=>!p.country).map(p=>p.countryName||''))];
