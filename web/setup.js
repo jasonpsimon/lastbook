@@ -810,7 +810,7 @@
     box.innerHTML = `<h2>${ico('map')}${mapOnly ? 'Choose maps' : 'Your offline maps'}</h2>
       <p class="s-mapnote">Choose any mix of places. Every installed map is shown together.</p>
       ${now === 'us' ? '<p class="s-mapnote">All includes every US state map. Select states only for their available street-address search, or add maps from other countries.</p>' : choice.pack === 'medium' ? '<p class="s-mapnote">Medium includes California. Other maps are added alongside it.</p>' : ''}
-      <div id="regionPicker"><p role="status">Loading the offline map…</p></div>
+      <div id="regionPicker" role="group" data-i18n-aria-label="regionPicker.places" data-i18n-lang><p role="status">Loading the offline map…</p></div>
       ${!mapOnly && canSkipMap() ? `<button type="button" class="s-link" id="skipMap" aria-pressed="${skippedMap()}">${now === 'us' ? 'No street-address search' : 'No local map'} — skip for now</button>` : ''}
       <p class="s-hint" id="mapHint" role="status"></p>`;
     if ($('#skipMap')) $('#skipMap').onclick = () => {
@@ -830,7 +830,7 @@
         selected: mapOnly ? mapCart : pickedMaps(),
         locked: mapOnly ? [...new Set([...(cur()?.installed_maps || []), ...maps()].filter(m => m.included === true).map(m => m.id))] : [],
         ...pickerSettings(), geocode: offlinePlaces,
-        routeDisabledText: pickerTranslate('routeDisabled'),
+        get routeDisabledText() { return pickerTranslate('routeDisabled'); },
         formatBytes: bytes => (bytes < 0 ? '−' : '') + (bytes === 0 ? '0 B' : size(Math.abs(bytes))),
         t: pickerTranslate,
         onChange: state => {
@@ -847,6 +847,7 @@
           }
         }
       });
+      globalThis.LastbookI18n?.apply($('#regionPicker'));
       if (!mapOnly) summary();
     } catch {
       if (version !== pickerVersion) return;
@@ -1416,6 +1417,7 @@
     if (confirmCancel) { confirmCancel = false; jobView(S.job); const b = main.querySelector('[data-act="cancel"]'); if (b) b.focus() }
     else if (confirmRemove || confirmOld) { const f = confirmRemove ? '#rmAi' : '#rmOld'; confirmRemove = confirmOld = false; manageView(); $(f).focus() }
   });
+  if (globalThis.LastbookI18n) document.addEventListener('lastbook:languagechange', () => regionPicker?.refresh?.());
   /* the window comes back to the front: the job may have moved on, or a restart paused it */
   addEventListener('focus', () => { if (view === 'job') call('job').then(j => { if (!j || view !== 'job' || cancelling) return; S.job = j; if (wasStopping(j)) { cancelled(); return } jobView(j); poll() }).catch(() => { }) });
 

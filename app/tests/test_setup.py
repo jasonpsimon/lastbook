@@ -92,6 +92,127 @@ window.applyI18n = function(scope, engine, paramsFor) {
                 worker.join()
                 setup_stub.STUB = previous
 
+    def test_saved_language_refreshes_the_mounted_picker(self):
+        """Saved preferences update every picker label without replacing its state or inputs."""
+        saved = 'en'
+        posts = []
+
+        class Handler(setup_stub.H):
+            def do_GET(self):
+                if urlparse(self.path).path == '/api/ui-language':
+                    return self.send(200, {'language': saved})
+                return super().do_GET()
+
+            def do_POST(self):
+                nonlocal saved
+                if urlparse(self.path).path == '/api/ui-language':
+                    saved = json.loads(self.rfile.read(int(self.headers['Content-Length'])))['language']
+                    posts.append(saved)
+                    return self.send(200, {'language': saved})
+                self.send(403, {'error': 'Read-only fixture.'})
+
+        previous = setup_stub.STUB
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        browser = None
+        try:
+            browser = picker_browser.Browser()
+            browser.call('Page.addScriptToEvaluateOnNewDocument', {'source': 'window.LB_DESKTOP_LANGUAGE = true;'})
+            catalogs = {locale: json.loads((ROOT / 'translations/desktop' / (locale + '.json')).read_text(encoding='utf-8'))
+                        for locale in ('en', 'vi')}
+            for scenario in ('mac-small', 'manage'):
+                with self.subTest(scenario=scenario):
+                    saved = 'en'
+                    setup_stub.STUB = setup_stub.Stub(scenario)
+                    setup_stub.STUB.M = copy.deepcopy(setup_stub.STUB.M)
+                    setup_stub.STUB.s['recommend']['pack'] = 'small'
+                    browser.open(f'http://lastbook.invalid:{server.server_port}/ui/setup.html')
+                    if scenario == 'manage':
+                        browser.wait("!!document.querySelector('#mapCh')")
+                        browser.click('#mapCh')
+                    browser.wait("!!document.querySelector('#regionPicker .rp-footer') && !document.querySelector('#languageSettings').hidden")
+                    browser.click('#regionPicker [data-nav="north-america"]')
+                    browser.click('#regionPicker [data-nav="US"]')
+                    browser.click('#regionPicker [data-action="neighbors"]')
+                    browser.click('#regionPicker [data-place="US-AZ"]')
+                    browser.js("""window.mountedPicker = document.querySelector('#regionPicker');
+                        window.searchInput = mountedPicker.querySelector('input[type=search]');
+                        mountedPicker.querySelector('.rp-route').open = true;
+                        mountedPicker.querySelector('[data-route-query="0"]').value = 'offline query';
+                        searchInput.value = 'no such place'; searchInput.dispatchEvent(new Event('input', {bubbles:true}));
+                        searchInput.focus(); searchInput.setSelectionRange(2, 5);
+                        window.listScroll = mountedPicker.querySelector('.rp-list-body').scrollTop;
+                    """)
+
+                    def save(locale, count):
+                        browser.js(f"document.querySelector('#interfaceLanguage').value = {json.dumps(locale)}; document.querySelector('#languageSettings').requestSubmit()")
+                        browser.wait("document.querySelector('#languageStatus').getAttribute('data-i18n') === 'language.saved'")
+                        actual = browser.js("""(() => {
+                            const p = document.querySelector('#regionPicker');
+                            const text = s => p.querySelector(s).textContent;
+                            const lang = s => p.querySelector(s).closest('[lang]')?.lang;
+                            return {samePicker:p === mountedPicker, sameSearch:p.querySelector('input[type=search]') === searchInput,
+                                focus:document.activeElement === searchInput, start:searchInput.selectionStart, end:searchInput.selectionEnd,
+                                query:searchInput.value, routeQuery:p.querySelector('[data-route-query="0"]').value,
+                                count:text('.rp-selection > b'), countLang:lang('.rp-selection > b'),
+                                search:searchInput.placeholder, searchLang:lang('input[type=search]'),
+                                world:text('[data-nav="world"]'), neighbors:text('[data-action="neighbors"]'),
+                                route:text('.rp-route summary'), hint:text('.rp-route-box .rp-hint'),
+                                from:text('.rp-route-fields label'), geocode:text('[data-action="geocode"]'),
+                                noResults:text('.rp-results p'), note:text('.rp-list-note'), message:text('.rp-message'),
+                                disabledText:text('.rp-route-disabled-text'),
+                                selected:p.querySelector('[data-place="US-AZ"]').checked,
+                                scroll:p.querySelector('.rp-list-body').scrollTop,
+                                view:text('.rp-heading')};
+                        })()""")
+                        catalog = catalogs[locale]
+                        for field, key in {'search':'search', 'world':'world', 'neighbors':'neighbors', 'hint':'routeHint',
+                                           'from':'from', 'geocode':'findPlaces', 'noResults':'noResults', 'note':'listNote',
+                                           'disabledText':'routeDisabled', 'message':'noNeighbors'}.items():
+                            self.assertEqual(actual[field], catalog['regionPicker.' + key], (scenario, locale, field, actual))
+                        self.assertEqual(actual['route'], catalog['regionPicker.route'] + '…')
+                        message = catalog['regionPicker.selectedCount']
+                        if isinstance(message, dict):
+                            message = message['one' if locale == 'en' and count == 1 else 'other']
+                        self.assertEqual(actual['count'], message.replace('{count}', str(count)))
+                        self.assertEqual(actual['countLang'], locale)
+                        self.assertEqual(actual['searchLang'], locale)
+                        self.assertTrue(actual['samePicker'] and actual['sameSearch'] and actual['focus'])
+                        self.assertTrue(actual['selected'])
+                        self.assertEqual((actual['start'], actual['end']), (2, 5))
+                        self.assertEqual(actual['query'], 'no such place')
+                        self.assertEqual(actual['routeQuery'], 'offline query')
+                        self.assertEqual(actual['view'], 'United States')
+                        self.assertEqual(actual['scroll'], browser.js('listScroll'))
+
+                    save('vi', 1)
+                    browser.click('#regionPicker [data-place="US-FL"]')
+                    browser.js('searchInput.focus(); searchInput.setSelectionRange(2, 5)')
+                    save('en', 2)
+                    browser.js("""searchInput.value = ''; searchInput.dispatchEvent(new Event('input', {bubbles:true}));
+                        mountedPicker.querySelector('[data-place="US-FL"]').focus({preventScroll:true});
+                        const list = mountedPicker.querySelector('.rp-list-body'); list.scrollTop = 150;
+                        window.listScroll = list.scrollTop;
+                        document.querySelector('#languageSettings').requestSubmit();
+                    """)
+                    browser.wait("document.querySelector('#languageStatus').getAttribute('data-i18n') === 'language.saved'")
+                    self.assertEqual(browser.js('document.activeElement.dataset.place'), 'US-FL')
+                    self.assertGreater(browser.js('listScroll'), 0)
+                    self.assertEqual(browser.js("mountedPicker.querySelector('.rp-list-body').scrollTop"), browser.js('listScroll'))
+                    self.assertEqual(setup_stub.STUB.requests, [])
+            self.assertEqual(posts, ['vi', 'en', 'en', 'vi', 'en', 'en'])
+        finally:
+            try:
+                if browser is not None:
+                    browser.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+                worker.join()
+                setup_stub.STUB = previous
+
+
 ALLOWED = {'127.0.0.1'}     # an address, not 'localhost': Windows tries ::1 first, which the test server does not listen on
 MiB = 1024 * 1024
 
