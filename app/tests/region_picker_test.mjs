@@ -118,7 +118,21 @@ for (const freeBytes of [0,100,null,undefined]) {
   assert.equal(removal.state().fits,true,'Pure removal works on full disks or unknown free space');
   removal.set({freeBytes:20,baseNeedBytes:999,marginBytes:888});
   assert.deepEqual(removal.state().remove,['KS'],'Space updates preserve removal');
-  assert.equal(removal.state().needBytes,0);
+  assert.equal(removal.state().needBytes,1887,'External staging work still needs its reserve');
+  assert.equal(removal.state().fits,false);
+  removal.set({baseNeedBytes:0});
+  assert.equal(removal.state().needBytes,0,'Removing the external work restores pure removal');
+  assert.equal(removal.state().fits,true);
+}
+for (const baseNeedBytes of [2e9,5e9]) {
+  for (const freeBytes of [0,1e9,null]) {
+    const addressOnly = C.createModel({regions,maps,mode:'manage',installed:['KS'],baseNeedBytes,freeBytes});
+    assert.deepEqual(addressOnly.state().add,[]);
+    assert.equal(addressOnly.state().needBytes,baseNeedBytes+2e9,'Address-only work needs space and reserve');
+    assert.equal(addressOnly.state().fits,freeBytes===null?null:false);
+    addressOnly.toggle('US-KS');
+    assert.equal(addressOnly.state().needBytes,baseNeedBytes+2e9,'Removal does not pay for staging');
+  }
 }
 const unknown=C.createModel({regions,maps,selected:['KS'],freeBytes:null,marginBytes:0});
 assert.equal(unknown.state().fits,null,'Unknown free space is not a refusal');
