@@ -84,6 +84,25 @@
     }
     return result;
   }
+  // Geographic display windows frame a continent's main land mass, not its
+  // countries' overseas possessions. Source shapes and route geometry stay intact.
+  const continentWindows = {europe: [-25, 34, 65, 82]};
+  function clipBox(ring, box) {
+    let result = ring;
+    for (const [axis, edge, direction] of [[0,box[0],1],[0,box[2],-1],[1,box[1],1],[1,box[3],-1]]) {
+      const input = result; result = [];
+      for (let i=0; i<input.length; i++) {
+        const a=input[i], b=input[(i+1)%input.length];
+        const ain=(a[axis]-edge)*direction>=0, bin=(b[axis]-edge)*direction>=0;
+        if (ain) result.push(a);
+        if (ain!==bin) {
+          const t=(edge-a[axis])/(b[axis]-a[axis]);
+          result.push(a.map((v,j)=>j===axis?edge:v+t*(b[j]-v)));
+        }
+      }
+    }
+    return result.length>=3 ? result : [];
+  }
   function mapLayout(data, level, id, width=900, height=520) {
     const places={...data.countries,...data.regions};
     const continents=Object.fromEntries(data.continents.map(c=>[c.id,c]));
@@ -92,8 +111,10 @@
     const insets=[];
     const usa=level==='country'&&id==='US', north=level==='continent'&&id==='north-america';
     const insetIds=['US-AK','US-HI','US-PR'].filter(k=>data.regions[k]&&(usa||north));
-    // The tiny outlying atolls are not legible here. Do not draw an empty inset frame.
+    // Tiny remote islands have no readable outline at this level. Leave out their empty inset.
     let main=shapes;
+    const windowBox = level==='continent' && continentWindows[id];
+    if (windowBox) main=main.map(s=>({...s,rings:worldShape(s.rings).map(r=>clipBox(r,windowBox)).filter(r=>r.length)}));
     if (usa) main=shapes.filter(s=>!insetIds.includes(s.id));
     if (north) main=shapes.filter(s=>s.id!=='UM').map(s=>s.id==='US'?{...s,rings:s.rings.filter(r=>{
       const b=boundsOf(r); return b[0]>-130&&b[2]<-60&&b[1]>24&&b[3]<51;
@@ -127,7 +148,7 @@
       } else result.push({id:key,rings:projected});
       insets.push({id:key,box:[x,y,w,h]});
     });
-    return {shapes:result,insets};
+    return {shapes:result,insets,fitBox:box};
   }
   function pointInPolygon([x, y], rings) {
     let inside = false;
@@ -180,25 +201,30 @@
     }
     function setPlace(id, want) {
       const k = mapId(id);
-      if (!k || !actionable(id)) return;
+      if (!k || !actionable(id) || (opts.locked || []).includes(k)) return;
       if (installed.has(k)) {
         if (mode === 'manage') { if (want) remove.delete(k); else remove.add(k) }
       } else { if (want && available(id)) add.add(k); else add.delete(k) }
     }
-    function selectAll(id, want = true) { leafIds(id).forEach(k => setPlace(k, want)) }
+    function selectAll(id, want = true) {
+      leafIds(id).forEach(k => setPlace(k, want));
+      if (!want && data.countries[id]?.map_ids?.length) setPlace(id, false);
+    }
     function set(next) {
+      for (const key of ['locked','freeBytes','baseNeedBytes','marginBytes','routeEnabled']) if (key in next) opts[key] = next[key];
       if (next.installed !== undefined) installed = new Set(next.installed);
       if (next.selected !== undefined) add = new Set(next.selected);
       add = new Set([...add].filter(k => allMapIds.has(k) && !installed.has(k) && maps.has(k) && maps.get(k).available !== false));
-      remove = new Set();
+      if ('installed' in next || 'selected' in next) remove = new Set();
+      remove = new Set([...remove].filter(k => !(opts.locked || []).includes(k)));
     }
     function state() {
       const sum = (ids, key) => [...ids].reduce((n, k) => n + bytes(k, key), 0);
       const downloadBytes = sum(add, 'download_bytes'), addedDisk = sum(add, 'installed_bytes');
       const freed = sum(remove, 'installed_bytes');
-      const needBytes = Math.max(0, (opts.baseNeedBytes ?? 0) + downloadBytes + addedDisk + (opts.marginBytes ?? 2e9) - freed);
+      const needBytes = add.size ? Math.max(0, (opts.baseNeedBytes ?? 0) + downloadBytes + addedDisk + (opts.marginBytes ?? 2e9)) : 0;
       return {add: [...add].sort(), remove: [...remove].sort(), downloadBytes,
-        diskBytes: addedDisk - freed, needBytes, fits: opts.freeBytes != null && needBytes <= opts.freeBytes};
+        diskBytes: addedDisk - freed, needBytes, fits: !add.size ? true : opts.freeBytes == null ? null : needBytes <= opts.freeBytes};
     }
     function neighbors() {
       const result = new Set();
@@ -238,6 +264,16 @@
       isInstalled, isRemoved,
       sizes: id => ({downloadBytes: bytes(mapId(id), 'download_bytes'), diskBytes: bytes(mapId(id), 'installed_bytes')})};
   }
+  // Prefer subdivisions for shared manifest ids, so a territory opens in its
+  // parent checklist. Country outlines still share selection and availability.
+  function uniquePlaces(entries) {
+    const seen = new Set();
+    return entries.filter(([,p]) => {
+      const ids = p.map_ids || [];
+      if (ids.length && ids.some(id=>seen.has(id))) return false;
+      ids.forEach(id=>seen.add(id)); return true;
+    });
+  }
   // Great-circle interpolation. Adjacent samples are at most ten kilometres apart.
   function route(data, from, to) {
     for (const p of [from, to]) if (!Number.isFinite(p.lat) || !Number.isFinite(p.lon) || Math.abs(p.lat) > 90 || Math.abs(p.lon) > 180) throw new Error('Invalid route coordinate');
@@ -254,7 +290,7 @@
       tangent = axis.map((x, i) => x - d * a[i]); length = Math.hypot(...tangent);
     }
     tangent = tangent.map(x => x / length);
-    const candidates = [...Object.entries(data.regions), ...Object.entries(data.countries).filter(([, p]) => !p.children?.length)]
+    const candidates = uniquePlaces([...Object.entries(data.regions), ...Object.entries(data.countries).filter(([, p]) => !p.children?.length)])
       .map(([id, p]) => ({id, box: p.box, rings: decodeShape(p.shape)}));
     const found = new Set();
     for (let i = 0; i <= steps; i++) {
@@ -275,7 +311,7 @@
     const continents = Object.fromEntries(data.continents.map(c => [c.id, c]));
     const hits = [];
     for (const c of data.continents) if (normalize(c.name).includes(q)) hits.push({id: c.id, name: c.name, type: 'continent'});
-    for (const [id, p] of Object.entries({...data.countries, ...data.regions, ...extraPlaces(data, maps)})) {
+    for (const [id, p] of uniquePlaces(Object.entries({...data.regions, ...data.countries, ...extraPlaces(data, maps)}))) {
       const country = p.country ? data.countries[p.country] : p;
       const continent = continents[country.continent];
       if (normalize([p.name, p.countryName, country.name, continent?.name].join(' ')).includes(q)) hits.push({id, name: p.name, type: p.extra ? 'map' : p.country ? 'region' : 'country', country: p.country, countryName: p.countryName, continent: country.continent});

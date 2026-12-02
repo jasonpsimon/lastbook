@@ -101,6 +101,19 @@ class BuildRegionsFixture(unittest.TestCase):
         data = self.build([country], [])
         self.assertEqual(data['countries']['SV']['box'], [0.29, -0.3, 1.3, 1.29])
 
+    def test_us_territory_ids_are_shared_with_country_aliases(self):
+        codes = ['PR', 'GU', 'VI', 'AS', 'MP']
+        countries = [feature({'ISO_A2_EH': code, 'NAME': code,
+                               'CONTINENT': 'North America'},
+                              [[i, 0], [i + 1, 0], [i + 1, 1], [i, 1], [i, 0]])
+                     for i, code in enumerate(['US'] + codes)]
+        data = self.build(countries, [])
+        for code in codes:
+            self.assertEqual(data['countries'][code]['map_ids'], [code])
+        self.assertEqual(data['regions']['US-PR']['map_ids'], ['PR'])
+        self.assertEqual(data['regions']['US-PR']['shape'], data['countries']['PR']['shape'])
+        self.assertNotIn('PR', data['regions']['US-PR']['neighbors'])
+
     def test_a_single_shared_corner_is_not_a_neighbor(self):
         country = feature({'ISO_A2_EH': 'US', 'NAME': 'United States',
                            'CONTINENT': 'North America'},
@@ -180,7 +193,8 @@ class ShippedRegions(unittest.TestCase):
                     if is_country:
                         self.assertIn(place['continent'], continent_ids)
                         prefix = 'eu-' if place['continent'] == 'europe' else ''
-                        self.assertEqual(place['map_ids'], [prefix + key.lower()])
+                        self.assertEqual(place['map_ids'], [key if key in
+                                         {'PR', 'GU', 'VI', 'AS', 'MP'} else prefix + key.lower()])
                         self.assertEqual(place['children'], sorted(set(place['children'])))
                         if place['children']:
                             self.assertIn(key, {'US', 'CA', 'MX', 'BR'})
