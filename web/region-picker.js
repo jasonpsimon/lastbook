@@ -14,6 +14,7 @@
     noCrossing: 'No places found along this line.', neighborsAdded: 'Added neighbouring places: {names}.',
     noNeighbors: 'No more neighbouring places are available.', other: 'Other maps', noShape: 'No map outline',
     download: 'Download', disk: 'On disk', needed: 'Space needed', free: 'Free space',
+    installedSize: 'Installed · {disk} on disk', frees: 'Frees {disk}',
     sizes: '{download} download · {disk} on disk', fit: 'This fits in the free space.',
     noFit: 'Not enough room. Choose fewer places or free some space.', unknownSpace: 'Free space is not known. Check it before downloading.',
     space: '{needed} needed · {free} free', open: 'Open {name}', none: 'None'
@@ -82,7 +83,7 @@
       const nav=!!continents[id] || level==='continent'&&!!data.countries[id];
       const title=label||p.name;
       const count=selectionCount(id);
-      const detail=group?t('count',{n:count}):model.actionable(id)?sizes(id):'';
+      const detail=group?t('count',{n:count}):model.isInstalled(id)?t(model.isRemoved(id)?'frees':'installedSize',{disk:size(model.sizes(id).diskBytes)}):model.actionable(id)?sizes(id):'';
       const name=nav?btn(title,`class="rp-name" data-nav="${esc(id)}"`):`<label class="rp-name-label" for="${uid}-check-${esc(id)}">${esc(title)}</label>`;
       return `<div class="rp-row ${esc(state)}${highlight===id?' rp-highlight':''}" data-row="${esc(id)}">${checkbox(id,group)}<div class="rp-row-main">${name}${detail?`<small>${esc(detail)}</small>`:''}</div>${nav?`<span class="rp-chevron" aria-hidden="true">›</span>`:state==='remove'||state==='installed'?`<span class="rp-badge">${esc(t(state))}</span>`:''}</div>`;
     }
