@@ -18,6 +18,7 @@ ROOT = HERE.parents[1]
 sys.path[:0] = [str(HERE.parent), str(ROOT)]
 from engine.setup import api, download, hardware, install, manifest  # noqa: E402
 from app.tests import multipart_fixture, shorttemp  # noqa: E402
+from app.tests.setup_picker_contract import SetupPickerContract  # noqa: E402,F401
 
 ALLOWED = {'127.0.0.1'}     # an address, not 'localhost': Windows tries ::1 first, which the test server does not listen on
 MiB = 1024 * 1024

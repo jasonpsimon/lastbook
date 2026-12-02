@@ -190,7 +190,8 @@ class PickerUI(unittest.TestCase):
         self.assertEqual(totals['setupNeed'], totals['pickerNeed'])
 
     def test_route_uses_the_offline_place_finder(self):
-        self.first_run()
+        self.first_run('manage')
+        self.browser.click('#mapCh')
         self.browser.wait("!!document.querySelector('.rp-route')")
         self.browser.click('.rp-route summary')
         self.browser.js("""['Montgomery', 'Tallahassee'].forEach((name, i) => {
