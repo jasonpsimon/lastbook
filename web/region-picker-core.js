@@ -33,8 +33,101 @@
     return p => { const [x, y] = project(p); return [width / 2 + (x - (w + e) / 2) * scale, height / 2 + (y - (s + n) / 2) * scale] };
   }
   function countryFit(box, width, height, padding = 20) {
-    const [w, s, e, n] = box, cos = Math.max(0.01, Math.cos((s + n) / 2 * rad));
+    const [w, s, e, n] = box;
+    // Cap the standard parallel for polar countries so their mainland stays readable.
+    const parallel = Math.max(-55, Math.min(55, (s+n)/2));
+    const cos = Math.max(0.01, Math.cos(parallel * rad));
     return fitProjection([[w, s], [e, n]], ([lon, lat]) => [lon * cos, -lat], width, height, padding);
+  }
+  // Use the shortest circular longitude interval, then keep each ring continuous.
+  function unwrapShape(rings) {
+    const lons = rings.flat().map(p => ((p[0] % 360) + 360) % 360).sort((a,b) => a-b);
+    if (!lons.length) return [];
+    let gap = -1, start = lons[0];
+    for (let i=0; i<lons.length; i++) {
+      const next = i+1 < lons.length ? lons[i+1] : lons[0]+360;
+      if (next-lons[i] > gap) { gap=next-lons[i]; start=next%360 }
+    }
+    const rawCenter = start + (360-gap)/2;
+    const center = rawCenter - 360*Math.round(rawCenter/360);
+    return rings.map(ring => {
+      let previous = center;
+      const result = ring.map(([lon,lat]) => { const x=lon+360*Math.round((previous-lon)/360); previous=x; return [x,lat] });
+      const mean = result.reduce((n,p)=>n+p[0],0)/Math.max(1,result.length);
+      const shift = 360*Math.round((center-mean)/360);
+      return result.map(([x,y])=>[x+shift,y]);
+    });
+  }
+  function boundsOf(points) {
+    const box = [Infinity,Infinity,-Infinity,-Infinity];
+    for (const [x,y] of points) { box[0]=Math.min(box[0],x); box[1]=Math.min(box[1],y); box[2]=Math.max(box[2],x); box[3]=Math.max(box[3],y) }
+    return box;
+  }
+  // Clip copies at the world seam instead of drawing an edge through the map.
+  function worldShape(rings) {
+    function clip(ring, edge, keepRight) {
+      const result=[];
+      for (let i=0; i<ring.length; i++) {
+        const a=ring[i], b=ring[(i+1)%ring.length], ain=keepRight?a[0]>=edge:a[0]<=edge, bin=keepRight?b[0]>=edge:b[0]<=edge;
+        if (ain) result.push(a);
+        if (ain!==bin) { const t=(edge-a[0])/(b[0]-a[0]); result.push([edge,a[1]+t*(b[1]-a[1])]) }
+      }
+      return result;
+    }
+    const result=[];
+    for (const ring of unwrapShape(rings)) {
+      const box=boundsOf(ring);
+      for (let k=Math.ceil((-180-box[2])/360); k<=Math.floor((180-box[0])/360); k++) {
+        const copy=clip(clip(ring.map(([x,y])=>[x+360*k,y]),-180,true),180,false);
+        if (copy.length>=3) result.push(copy);
+      }
+    }
+    return result;
+  }
+  function mapLayout(data, level, id, width=900, height=520) {
+    const places={...data.countries,...data.regions};
+    const continents=Object.fromEntries(data.continents.map(c=>[c.id,c]));
+    const ids=level==='country' ? (places[id].children?.length?places[id].children:[id]) : level==='continent'?continents[id].countries:Object.keys(data.countries);
+    const shapes=ids.map(k=>({id:k,rings:decodeShape(places[k].shape)}));
+    const insets=[];
+    const usa=level==='country'&&id==='US', north=level==='continent'&&id==='north-america';
+    const insetIds=['US-AK','US-HI','US-PR'].filter(k=>data.regions[k]&&(usa||north));
+    if (north&&places.UM) insetIds.push('UM');
+    let main=shapes;
+    if (usa) main=shapes.filter(s=>!insetIds.includes(s.id));
+    if (north) main=shapes.filter(s=>s.id!=='UM').map(s=>s.id==='US'?{...s,rings:s.rings.filter(r=>{
+      const b=boundsOf(r); return b[0]>-130&&b[2]<-60&&b[1]>24&&b[3]<51;
+    })}:s);
+    if (level==='world') {
+      main=main.map(s=>({...s,rings:worldShape(s.rings)}));
+      const project=fitProjection(main.flatMap(s=>s.rings.flat()),equalEarth,width,height,16);
+      return {shapes:main.map(s=>({...s,rings:s.rings.map(r=>r.map(project))})),insets};
+    }
+    // Unwrap all rings together so nearby countries share one longitude frame.
+    const all=main.flatMap(s=>s.rings), unwrapped=unwrapShape(all);
+    let offset=0;
+    main=main.map(s=>{const rings=unwrapped.slice(offset,offset+s.rings.length);offset+=s.rings.length;return {...s,rings}});
+    const points=main.flatMap(s=>s.rings.flat());
+    const mainHeight=usa&&insetIds.length?height*.80:height;
+    const box=boundsOf(points), central=(box[0]+box[2])/2;
+    const localEqualEarth=([lon,lat])=>equalEarth([lon-central,lat]);
+    const project=level==='country'?countryFit(box,width,mainHeight,18):fitProjection(points,localEqualEarth,width,height,18);
+    const result=main.map(s=>({...s,rings:s.rings.map(r=>r.map(project))}));
+    const slots=north?[[.015,.50,.18,.20],[.015,.75,.18,.12],[.015,.90,.18,.07],[.80,.86,.17,.10]]:[[.025,.79,.22,.19],[.27,.84,.15,.13],[.46,.86,.13,.1]];
+    insetIds.forEach((key,i)=>{
+      const [x,y,w,h]=slots[i].map((v,j)=>v*(j%2?height:width));
+      const decoded=decodeShape(places[key].shape);
+      // The inhabited Hawaiian chain, rather than distant tiny atolls, sets this inset's scale.
+      const body=key==='US-HI'?decoded.filter(r=>boundsOf(r)[0]>-162):decoded;
+      const rings=unwrapShape(body.length?body:decoded);
+      const fit=countryFit(boundsOf(rings.flat()),w,h,6);
+      const projected=rings.map(r=>r.map(p=>{const [a,b]=fit(p);return [a+x,b+y]}));
+      if (north&&key.startsWith('US-')) {
+        const us=result.find(s=>s.id==='US'); if (us) us.rings.push(...projected);
+      } else result.push({id:key,rings:projected});
+      insets.push({id:key,box:[x,y,w,h]});
+    });
+    return {shapes:result,insets};
   }
   function pointInPolygon([x, y], rings) {
     let inside = false;
@@ -81,7 +174,8 @@
       return !!k && (add.has(k) || (installed.has(k) && !remove.has(k)));
     };
     function triState(id) {
-      const ids = leafIds(id).filter(actionable), n = ids.filter(chosen).length;
+      if (data.countries[id]&&chosen(id)) return 'all';
+      const ids = leafIds(id).filter(actionable), n = ids.filter(k=>chosen(k)||chosen(places[k]?.country)).length;
       return n === 0 ? 'none' : n === ids.length ? 'all' : 'partial';
     }
     function setPlace(id, want) {
@@ -116,11 +210,32 @@
       }
       return [...result].sort();
     }
+    function listIds(level, id) {
+      if (level==='world') return data.continents.map(c=>c.id);
+      if (level==='continent') return continents.get(id)?.countries.slice() || [];
+      if (level==='country') {
+        const result=leafIds(id);
+        if (places[id]?.children?.length && (available(id)||isInstalled(id))) result.unshift(id);
+        return result;
+      }
+      return Object.keys(extras).filter(k=>(extras[k].countryName||'')===id);
+    }
+    function renderState(id) {
+      const ids=leafIds(id), group=continents.has(id)||!!places[id]?.children?.length;
+      if (!group) return ids.some(k=>isRemoved(k))?'remove':ids.some(k=>isInstalled(k))?'installed':chosen(id)?'selected':available(id)?'available':'unavailable';
+      if (ids.some(isRemoved)) return 'remove';
+      if (chosen(id) && available(id)) return 'selected';
+      const state=triState(id);
+      if (state==='partial') return 'partial';
+      if (state==='all') return ids.filter(actionable).every(isInstalled)?'installed':'selected';
+      return ids.some(available)?'available':'unavailable';
+    }
+    const isInstalled=id=>(places[id]?.map_ids||[]).some(k=>installed.has(k));
+    const isRemoved=id=>(places[id]?.map_ids||[]).some(k=>remove.has(k));
     set({selected: opts.selected || [], installed: opts.installed || []});
-    return {data, places, extras, maps, mode, available, actionable, availableIds, mapId, leafIds, chosen, triState, neighbors,
+    return {data, places, extras, maps, mode, available, actionable, availableIds, mapId, leafIds, chosen, triState, neighbors, listIds, renderState,
       setPlace, selectAll, set, state, toggle: id => setPlace(id, !chosen(id)),
-      isInstalled: id => (places[id]?.map_ids || []).some(k => installed.has(k)),
-      isRemoved: id => (places[id]?.map_ids || []).some(k => remove.has(k)),
+      isInstalled, isRemoved,
       sizes: id => ({downloadBytes: bytes(mapId(id), 'download_bytes'), diskBytes: bytes(mapId(id), 'installed_bytes')})};
   }
   // Great-circle interpolation. Adjacent samples are at most ten kilometres apart.
@@ -167,5 +282,5 @@
     }
     return hits.sort((a, b) => Number(normalize(b.name).includes(q)) - Number(normalize(a.name).includes(q)) || a.name.localeCompare(b.name));
   }
-  return {decodeShape, equalEarth, fitProjection, countryFit, pointInPolygon, createModel, route, search};
+  return {decodeShape, equalEarth, fitProjection, countryFit, pointInPolygon, createModel, route, search, unwrapShape, worldShape, mapLayout};
 }));

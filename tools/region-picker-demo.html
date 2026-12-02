@@ -45,7 +45,7 @@ function start(regions) {
   window.demoPicker=picker;
   const clickNav=id=>[...document.querySelectorAll('[data-nav]')].find(n=>n.dataset.nav===id&&!n.disabled)?.click();
   if(params.get('level')==='continent')clickNav(params.get('continent')||'north-america');
-  if(params.get('level')==='country')clickNav(params.get('country')||'US');
+  if(params.get('level')==='country'){const id=params.get('country')||'US';clickNav(regions.countries[id].continent);clickNav(id);}
   split('remove').forEach(id=>{const node=[...document.querySelectorAll('[data-place]')].find(n=>regions.regions[n.dataset.place]?.map_ids.includes(id));node?.click();});
   document.body.dataset.ready='true';
   if(params.has('test'))selfTest(regions).catch(e=>{document.body.dataset.test='failed';const out=document.getElementById('test-output');out.hidden=false;out.textContent=e.stack;});
@@ -59,14 +59,22 @@ async function selfTest(regions) {
   const nav=id=>[...root.querySelectorAll('[data-nav]')].find(n=>n.dataset.nav===id&&!n.disabled).click();
   const search=text=>{const n=get('input[type=search]');n.value=text;n.dispatchEvent(new Event('input',{bubbles:true}));};
   const toggle=id=>[...root.querySelectorAll('[data-place]')].find(n=>n.dataset.place===id).click();
+  check(!get('[data-row="US-KS"]')&&!get('[data-row="US"]'),'World checklist shows only continents');
+  check(get('.rp-map svg').getBoundingClientRect().height>=460,'Map canvas is at least 460 pixels tall');
+  const work=get('.rp-work').getBoundingClientRect(), mapBox=get('.rp-map-panel').getBoundingClientRect();
+  check(mapBox.width/work.width>.62&&mapBox.width/work.width<.70,'Map uses about two thirds of the width');
+  picker.set({selected:['KS']});check(get('[data-shape="US"]').classList.contains('partial'),'Partial country has striped rendering state');picker.set({selected:[]});
   nav('north-america');check(get('.rp-heading').textContent==='North America','Continent navigation');
+  check(get('[data-row="US"]')&&!get('[data-row="US-KS"]')&&!get('[data-row="BR"]'),'Continent checklist shows only its countries');
   nav('US');check(get('.rp-heading').textContent==='United States','Country navigation');
+  check(get('[data-row="US-KS"]')&&!get('[data-row="MX"]'),'Country checklist shows only its children');
+  check(!get('.rp-map-label'),'No permanent state labels overlap');
   get('[data-group="US"]').click();check(picker.state().add.length===5,'Select all available children');
   toggle('US-MO');check(picker.state().add.length===4,'Untick only one');
   check(get('[data-group="US"]').indeterminate,'Native indeterminate checkbox');
   check(!picker.state().fits&&root.textContent.includes('Not enough room'),'Space refusal');
   picker.set({selected:[],installed:[]});
-  search('sao paulo');get('[data-jump="BR-SP"]').click();
+  search('sao paulo');check(get('.rp-list-body').hidden&&!get('.rp-results').hidden,'Search replaces the checklist');get('[data-jump="BR-SP"]').click();
   check(get('.rp-heading').textContent==='Brazil','Search navigates');
   check(picker.state().add.length===0,'Search does not tick');
   check(get('[data-row="BR-SP"]').classList.contains('rp-highlight'),'Search highlights');
@@ -88,7 +96,7 @@ async function selfTest(regions) {
   get('[data-action="route"]').click();check(!picker.state().add.includes('CO')&&get('.rp-message').textContent.includes('Colorado'),'Unavailable route place skipped');
   picker.destroy();check(root.childElementCount===0,'Destroy clears DOM');
   picker=RegionPicker.mount(root,{regions,maps,mode:'manage',installed:['KS','MO'],freeBytes:8e9,marginBytes:0});
-  nav('US');get('[data-shape="US-KS"]').focus();get('[data-shape="US-KS"]').dispatchEvent(new KeyboardEvent('keydown',{key:' ',bubbles:true}));
+  nav('north-america');nav('US');get('[data-shape="US-KS"]').focus();get('[data-shape="US-KS"]').dispatchEvent(new KeyboardEvent('keydown',{key:' ',bubbles:true}));
   check(document.activeElement===get('[data-shape="US-KS"]'),'Map keyboard focus survives redraw');
   check(picker.state().remove.includes('KS'),'Installed map click marks removal');
   check(get('[data-shape="US-KS"]').classList.contains('remove'),'Removal striped class');

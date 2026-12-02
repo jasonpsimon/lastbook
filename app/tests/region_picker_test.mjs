@@ -17,6 +17,38 @@ for (const p of [[-102, 25], [-89, 40]]) {
   const [x, y] = fit(p); assert(x >= 19 && x <= 781 && y >= 19 && y <= 431);
 }
 console.log('Region picker geometry passed.');
+assert.equal(typeof C.unwrapShape, 'function', 'Dateline-aware geometry is available');
+const seam = [[[178, -18], [-179, -18], [-179, -16], [178, -16], [178, -18]]];
+const unwrapped = C.unwrapShape(seam);
+assert(Math.max(...unwrapped.flat().map(p => p[0])) - Math.min(...unwrapped.flat().map(p => p[0])) < 4, 'Fiji-like rings fit across the antimeridian');
+assert.deepEqual(seam[0][1], [-179, -18], 'Unwrapping does not mutate source coordinates');
+const real = JSON.parse(fs.readFileSync(new URL('../../web/regions.json', import.meta.url), 'utf8'));
+for (const id of ['FJ', 'RU']) {
+  const rings = C.unwrapShape(C.decodeShape(real.countries[id].shape));
+  const lons = rings.flat().map(p => p[0]);
+  assert(Math.max(...lons) - Math.min(...lons) < 200, id + ' fits without the near-global dateline box');
+}
+for (const [level, id] of [['world',''], ['continent','north-america'], ['country','US'], ['country','BR'], ['country','MX'], ['country','CA']]) {
+  const layout = C.mapLayout(real, level, id, 900, 520);
+  const points = layout.shapes.flatMap(s => s.rings.flat());
+  assert(points.length > 0);
+  for (const [x,y] of points) assert(x >= -0.1 && x <= 900.1 && y >= -0.1 && y <= 520.1, id + ' stays in its canvas');
+  const width = Math.max(...points.map(p=>p[0])) - Math.min(...points.map(p=>p[0]));
+  const height = Math.max(...points.map(p=>p[1])) - Math.min(...points.map(p=>p[1]));
+  assert(width > 500 && height > 350, id + ' fills its canvas');
+  if (id === 'north-america') {
+    const canada=layout.shapes.find(s=>s.id==='CA').rings.flat();
+    assert(Math.max(...canada.map(p=>p[0]))-Math.min(...canada.map(p=>p[0]))>400, 'Pacific outlying islands do not shrink North America');
+  }
+  if (id === 'US') {
+    assert.deepEqual(layout.insets.map(i=>i.id), ['US-AK','US-HI','US-PR']);
+    const hawaii=layout.shapes.find(s=>s.id==='US-HI');
+    assert(Math.max(...hawaii.rings.map(r=>Math.max(...r.map(p=>p[0]))-Math.min(...r.map(p=>p[0]))))>15, 'Hawaii inset keeps the main islands readable');
+    const mainland = layout.shapes.filter(s=>!['US-AK','US-HI','US-PR'].includes(s.id)).flatMap(s=>s.rings.flat());
+    assert(Math.max(...mainland.map(p=>p[0])) - Math.min(...mainland.map(p=>p[0])) > 600, 'Contiguous US is not shrunk by Alaska');
+  }
+}
+console.log('Real outline fit, antimeridian and US inset checks passed.');
 const regions = JSON.parse(fs.readFileSync(new URL('fixtures/regions-mini.json', import.meta.url), 'utf8'));
 const maps = ['KS', 'MO', 'OK', 'NE', 'TX', 'th', 'sv', 'BR-SP', 'MX-CHH', 'MX-COA'].map(id =>
   ({id, download_bytes: 100, installed_bytes: 200}));
@@ -28,8 +60,17 @@ assert(!m.available('US-CO'));
 assert(!m.available('BR-RJ'));
 assert(!m.available('US'), 'Having available children does not publish a country map');
 assert.equal(m.triState('US'), 'none');
+assert.deepEqual(m.listIds('world'), ['north-america','south-america','asia']);
+assert.deepEqual(m.listIds('continent','north-america'), ['US','MX','SV']);
+assert.deepEqual(m.listIds('country','US'), regions.countries.US.children);
+assert.equal(m.renderState('US'), 'available');
+m.setPlace('US-KS',true);
+assert.equal(m.renderState('US'), 'partial', 'Part-selected country is striped, not solid');
+assert.equal(m.renderState('north-america'), 'partial');
+m.setPlace('US-KS',false);
 m.selectAll('US', true);
 assert.equal(m.triState('US'), 'all');
+assert.equal(m.renderState('US'), 'selected', 'All available children give a solid country');
 assert.equal(m.triState('north-america'), 'partial');
 assert.deepEqual(m.state().add, ['KS', 'MO', 'NE', 'OK', 'TX']);
 m.setPlace('US-KS', false);
@@ -57,6 +98,11 @@ const duplicates = C.createModel({regions, maps, selected: ['KS', 'KS', 'CO', 'u
 assert.deepEqual(duplicates.state().add, ['KS']);
 assert.equal(duplicates.state().downloadBytes, 100);
 console.log('Region picker selection, availability, tri-state and space checks passed.');
+const wholeData=structuredClone(regions);wholeData.countries.US.map_ids=['us'];
+const whole=C.createModel({regions:wholeData,maps:[...maps,{id:'us',kind:'country',download_bytes:1,installed_bytes:2}],selected:['us'],freeBytes:1e12});
+assert.equal(whole.triState('US'),'all','A selected whole-country map covers the country');
+assert.equal(whole.renderState('US'),'selected');
+assert(whole.listIds('country','US').includes('US'));
 assert.equal(typeof m.neighbors, 'function', 'Neighbor shortcut exists');
 m.set({selected: ['KS']});
 assert.deepEqual(m.neighbors(), ['US-MO', 'US-NE', 'US-OK']);
@@ -116,7 +162,7 @@ if (chromium) {
   for (const theme of ['light', 'dark']) {
     const page = new URL('../../tools/region-picker-demo.html', import.meta.url);
     page.search = '?test=1&theme=' + theme;
-    const result = spawnSync(chromium, ['--headless=new', '--no-sandbox', '--disable-gpu', '--disable-background-networking', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=3000', '--dump-dom', page.href], {encoding: 'utf8', timeout: 20000, maxBuffer: 4 * 1024 * 1024});
+    const result = spawnSync(chromium, ['--headless=new', '--no-sandbox', '--disable-gpu', '--disable-background-networking', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=3000', '--window-size=1300,1000', '--dump-dom', page.href], {encoding: 'utf8', timeout: 20000, maxBuffer: 4 * 1024 * 1024});
     assert.equal(result.status, 0, result.stderr || result.error?.message);
     assert.match(result.stdout, /<body[^>]*data-test="passed"/, result.stdout.match(/<pre id="test-output"[^>]*>([\s\S]*?)<\/pre>/)?.[1] || 'Harness failed to run');
   }
