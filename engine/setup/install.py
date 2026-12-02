@@ -746,7 +746,7 @@ def migrate_flat(lib):
 def remove_map(lib, name):
     """Release in-flight map reads before moving files, including on Windows."""
     from engine import map_sets
-    with map_sets.releasing(lib):
+    with map_sets.releasing(lib, name):
         return _remove_map(lib, name)
 
 

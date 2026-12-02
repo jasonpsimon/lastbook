@@ -23,6 +23,8 @@ requests, and adds a few read-only endpoints:
 Nothing in library-data is written. Caches go to derived/cache.
 """
 import argparse, functools, hashlib, html, io, ipaddress, json, math, os, re, sqlite3, struct, sys, threading, time, traceback, urllib.parse, zlib
+from contextlib import contextmanager
+import tempfile
 from array import array
 from pathlib import Path
 
@@ -1096,52 +1098,206 @@ def resource_dbs(kinds):
     return list(dict.fromkeys(path for path in paths if path.exists()))
 
 
-def _resource_rows(west, south, east, north, kinds):
-    """Bound each SQL result and the merged records to 2000 before clustering or ranking."""
-    out, seen = [], set()
+class _MapRows(list):
+    """A bounded member prefix retains its source completeness after display deduplication."""
+    capped = False
+
+
+def _query_rows(db, sql, args):
+    # Aggregate cursors hold the set's read lease; Python never pulls an unbounded list.
+    try:
+        if hasattr(db, 'rows'):
+            yield from db.rows(sql, args)
+        else:
+            yield from db.execute(sql, args)
+    except map_sets.MapRemoved:
+        return  # a set removed after discovery contributes no rows
+
+
+def _service_queries(west, south, east, north, kinds):
     if not kinds:
-        return out
+        return
+    sources = _poi_sources(west,south,east,north)
+    # One-to-one matches retain every distinct row within a set, even when a
+    # sparse overlapping build has only one representation of two nearby taps.
+    with _group_store() as matches:
+        matches.executescript('CREATE TABLE used(current,previous,id,PRIMARY KEY(current,previous,id));'
+                              'CREATE TABLE decision(source,id,duplicate,PRIMARY KEY(source,id));')
+        previous = []
+        for index, (db, dedupe) in enumerate(sources):
+            prior = tuple((i,p,d) for i,p,d in previous if not (hasattr(db,'path') and hasattr(p,'path')
+                          and map_sets._unit(Path(lastbook_paths.DATA).resolve(),db.path)
+                              == map_sets._unit(Path(lastbook_paths.DATA).resolve(),p.path)))
+            for _, old, _ in prior:
+                old.create_function('poi_metres',4,lambda y,x,yy,xx: haversine(y,x,yy,xx)[0]*1000,deterministic=True)
+            def duplicate(id_, cls, name, lon, lat, prior=prior, index=index):
+                saved = matches.execute('SELECT duplicate FROM decision WHERE source=? AND id=?',(index,id_)).fetchone()
+                if saved:
+                    return saved[0]  # SQL top-k continuation may revisit this same row
+                dy = 1 / 111000
+                dx = dy / max(.01,math.cos(math.radians(lat)))
+                found = 0
+                for i, old, skip_socal in prior:
+                    sql = ('SELECT rowid FROM poi WHERE cls=? AND name IS ? AND lon BETWEEN ? AND ? '
+                           'AND lat BETWEEN ? AND ? AND poi_metres(lat,lon,?,?)<=1'
+                           + (' AND socal(cls,lon,lat)=0' if skip_socal else ''))
+                    for old_id, in _query_rows(old,sql,(cls,name,max(west,lon-dx),min(east,lon+dx),
+                                                       max(south,lat-dy),min(north,lat+dy),lat,lon)):
+                        excluded = matches.execute('SELECT duplicate FROM decision WHERE source=? AND id=?',(i,old_id)).fetchone()
+                        if excluded and excluded[0]:
+                            continue
+                        used = matches.execute('SELECT 1 FROM used WHERE current=? AND previous=? AND id=?',(index,i,old_id)).fetchone()
+                        if not used:
+                            matches.execute('INSERT INTO used VALUES (?,?,?)',(index,i,old_id))
+                            found = 1
+                            break
+                    if found:
+                        break
+                matches.execute('INSERT INTO decision VALUES (?,?,?)',(index,id_,found))
+                return found
+            db.create_function('other_poi',5,duplicate)
+            where = ('FROM poi WHERE cls IN (%s) AND lon BETWEEN ? AND ? AND lat BETWEEN ? AND ?%s%s'
+                     % (','.join('?' * len(kinds)), ' AND socal(cls,lon,lat)=0' if dedupe else '',
+                        ' AND other_poi(rowid,cls,name,lon,lat)=0' if prior else ''))
+            yield db,where,(*kinds,west,east,south,north)
+            previous.append((index,db,dedupe))
+
+
+def _resource_queries(west, south, east, north, kinds):
+    if not kinds:
+        return
+    previous = []
     for path in resource_dbs(kinds):
         db = map_sets.connection(lastbook_paths.DATA, path)
         if db is None:
             continue
-        sql = ('SELECT r.id,r.kind,r.name,r.lat,r.lon,r.detail,r.source,r.source_id '
-               'FROM spatial s CROSS JOIN resource r ON r.id=s.id '
-               'WHERE s.minx>=? AND s.maxx<=? AND s.miny>=? AND s.maxy<=? '
-               'AND r.kind IN (%s) '
-               "GROUP BY r.source,r.source_id,CASE WHEN r.source_id IS NULL OR r.source_id='' THEN r.id END "
-               'ORDER BY r.id LIMIT 2000' % ','.join('?' * len(kinds)))
-        for row in db.execute(sql, (west, east, south, north, *kinds)):
-            key = (row[6], row[7]) if row[7] not in (None, '') else row[1:]
-            if key not in seen:
-                seen.add(key)
-                out.append(row)
-                if len(out) == 2000:
-                    return out
+        prior = tuple(previous)
+        def duplicate(source, source_id, kind, name, lat, lon, detail, prior=prior):
+            for old in prior:
+                if source_id not in (None, ''):
+                    sql, args = 'source IS ? AND source_id IS ?', (source,source_id)
+                else:
+                    sql, args = ('kind IS ? AND name IS ? AND lat=? AND lon=? AND detail IS ? AND source IS ?',
+                                 (kind,name,lat,lon,detail,source))
+                if next(_query_rows(old,'SELECT 1 FROM resource WHERE ' + sql + ' LIMIT 1',args),None):
+                    return 1
+            return 0
+        db.create_function('other_resource', 7, duplicate)
+        where = ('FROM spatial s CROSS JOIN resource r ON r.id=s.id '
+                 'WHERE s.minx>=? AND s.maxx<=? AND s.miny>=? AND s.maxy<=? '
+                 'AND r.kind IN (%s)%s' % (','.join('?' * len(kinds)),
+                 ' AND other_resource(r.source,r.source_id,r.kind,r.name,r.lat,r.lon,r.detail)=0' if prior else ''))
+        yield db, where, (west,east,south,north,*kinds)
+        previous.append(db)
+
+
+def _ranked_rows(queries, columns, coordinates, nearest=None, limit=2000):
+    out = _MapRows()
+    for db, where, args in queries:
+        if nearest is not None:
+            lat, lon = nearest
+            db.create_function('map_distance', 2, lambda y,x: haversine(lat,lon,y,x)[0], deterministic=True)
+            order = ' ORDER BY map_distance(%s)' % coordinates
+            take = max(64, limit * 4)
+        else:
+            order = ''
+            take = limit - len(out) + 1  # sentinel, before any name/display deduplication
+        if nearest is None:
+            out.extend(_query_rows(db, 'SELECT ' + columns + ' ' + where + ' LIMIT ?', (*args,take)))
+        else:
+            selected, fish, offset = [], set(), 0
+            while len(selected) < limit:
+                batch = list(_query_rows(db, 'SELECT ' + columns + ' ' + where + order + ' LIMIT ? OFFSET ?',
+                                         (*args,take,offset)))
+                for row in batch:
+                    if columns.startswith('cls'):
+                        c,n,x,y = row
+                        # Match the public named-place deduper before spending top-k slots.
+                        if n and any(n.lower() == old[1].lower() and abs(y-old[3]) < .0007
+                                     and abs(x-old[2]) < .0009 for old in selected if old[1]):
+                            continue
+                    elif row[1] == 'fish_stocking':
+                        key = (row[2],round(row[3],3),round(row[4],3),json.loads(row[5]).get('FishType'))
+                        if key in fish:
+                            continue
+                        fish.add(key)
+                    selected.append(row)
+                    if len(selected) == limit:
+                        break
+                if len(batch) < take:
+                    break
+                offset += take
+            out.extend(selected)
+        if nearest is None and len(out) > limit:
+            out.capped = True
+            del out[limit:]
+            break
+    if nearest is not None:
+        # Per-source SQL top-k bounds Python memory without dropping later maps.
+        y, x = (3,2) if columns.startswith('cls') else (3,4)
+        out.sort(key=lambda r: haversine(nearest[0],nearest[1],r[y],r[x])[0])
+        del out[limit:]
     return out
+
+
+def _resource_rows(west, south, east, north, kinds, nearest=None, limit=2000):
+    return _ranked_rows(_resource_queries(west,south,east,north,kinds),
+                        'r.id,r.kind,r.name,r.lat,r.lon,r.detail,r.source,r.source_id',
+                        'r.lat,r.lon', nearest, limit)
+
+
+@contextmanager
+def _group_store():
+    """Spill merged cell summaries to disk, with a bounded SQLite page cache."""
+    with tempfile.TemporaryDirectory(prefix='lastbook-map-') as folder:
+        db = sqlite3.connect(str(Path(folder) / 'groups.sqlite'))
+        try:
+            db.execute('PRAGMA cache_size=-1024')
+            db.execute('PRAGMA temp_store=FILE')
+            yield db
+        finally:
+            db.close()
+
+
+def _service_groups(west, south, east, north, kinds, cx, cy):
+    for db, where, args in _service_queries(west,south,east,north,kinds):
+        sql = ('SELECT cls,COUNT(*),AVG(lat),AVG(lon),MIN(lon),MAX(lon),MIN(lat),MAX(lat),MIN(name) '
+               + where + ' GROUP BY cls,CAST((lon+180)/? AS INT),CAST((lat+90)/? AS INT)')
+        yield from _query_rows(db, sql, (*args,cx,cy))
+
+
+def _resource_group_sources(west, south, east, north, kinds, cx, cy, crop_grid=True):
+    for db, where, args in _resource_queries(west,south,east,north,kinds):
+        # Apply the crop grid to crop rows, not to an entire mixed inventory.
+        g = ("CASE WHEN r.kind IN ('orchard','vineyard','berries','perennial_veg') AND ? > 1e-5 THEN 3 ELSE 1 END"
+             if crop_grid else '1')
+        sql = ('SELECT r.kind,COUNT(*),AVG(r.lat),AVG(r.lon),MIN(r.lon),MAX(r.lon),MIN(r.lat),MAX(r.lat),'
+               "r.name,r.detail,r.source,COUNT(DISTINCT CASE WHEN r.kind='fish_stocking' THEN r.name "
+               'ELSE r.source_id END) ' + where +
+               ' GROUP BY r.kind,CAST((r.lon+180)/(?*(' + g + ')) AS INT),'
+               'CAST((r.lat+90)/(?*(' + g + ')) AS INT)')
+        grid = (cx,cx,cy,cx) if crop_grid else (cx,cy)
+        yield from _query_rows(db, sql, (*args,*grid))
 
 
 def _resource_groups(west, south, east, north, kinds, cx, cy):
-    groups = {}
-    for id_, k, name, lat, lon, detail, source, source_id in _resource_rows(west, south, east, north, kinds):
-        g = 3 if k in CROP_KINDS and cx > 1e-5 else 1
-        key = (k, int((lon + 180) / (cx*g)), int((lat + 90) / (cy*g)))
-        groups.setdefault(key, []).append((name, lat, lon, detail, source, source_id if source_id not in (None, '') else id_))
-    out = []
-    for (kind, _, _), rows in groups.items():
-        name, _, _, detail, source, _ = rows[0]
-        n = len(rows)
-        sites = len({r[0] if kind == 'fish_stocking' else (r[4], r[5]) for r in rows})
-        out.append((kind, n, sum(r[1] for r in rows)/n, sum(r[2] for r in rows)/n,
-                    min(r[2] for r in rows), max(r[2] for r in rows), min(r[1] for r in rows), max(r[1] for r in rows),
-                    name, detail, source, sites))
-    return out
+    with _group_store() as store:
+        store.execute('CREATE TABLE groups(k,x,y,n,sites,lat,lon,x0,x1,y0,y1,name,detail,source,PRIMARY KEY(k,x,y))')
+        for row in _resource_group_sources(west,south,east,north,kinds,cx,cy,crop_grid=False):
+            k,n,lat,lon,x0,x1,y0,y1,name,detail,source,sites = row
+            store.execute('INSERT INTO groups VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) '
+                          'ON CONFLICT(k,x,y) DO UPDATE SET n=n+excluded.n,sites=sites+excluded.sites,'
+                          'lat=lat+excluded.lat,lon=lon+excluded.lon,x0=MIN(x0,excluded.x0),x1=MAX(x1,excluded.x1),'
+                          'y0=MIN(y0,excluded.y0),y1=MAX(y1,excluded.y1)',
+                          (k,int((lon+180)/cx),int((lat+90)/cy),n,sites,lat*n,lon*n,x0,x1,y0,y1,name,detail,source))
+        return store.execute('SELECT k,n,lat/n,lon/n,x0,x1,y0,y1,name,detail,source,sites '
+                             'FROM groups ORDER BY n DESC LIMIT 2001').fetchall()
 
 
 def resource_near(lat, lon, cls, limit):
     radius, rows = .15, []
     while radius <= 19.2:
-        rows = _resource_rows(lon-radius, lat-radius, lon+radius, lat+radius, [cls])
+        rows = _resource_rows(lon-radius, lat-radius, lon+radius, lat+radius, [cls], (lat,lon), limit)
         if cls == 'fish_stocking':
             rows = list({(r[2], round(r[3], 3), round(r[4], 3), json.loads(r[5]).get('FishType')): r for r in rows}.values())
         if len(rows) >= limit:
@@ -1167,7 +1323,7 @@ def resource_view(west, south, east, north, zoom, kinds):
                'name': name if sites == 1 else f'{sites:,} locations', 'label': HELP[k],
                'detail': json.loads(detail) if sites == 1 else {}, 'source': source}
               for k, n, lat, lon, x0, x1, y0, y1, name, detail, source, sites in rows[:2000]]
-    return {'points': points, 'records': sum(p['record_count'] for p in points), 'truncated': sum(r[1] for r in rows) >= 2000}
+    return {'points': points, 'records': sum(p['record_count'] for p in points), 'truncated': len(rows) > 2000}
 
 
 CLUSTER_PX = 46
@@ -1219,26 +1375,10 @@ def _poi_sources(west, south, east, north):
     return out
 
 
-def _service_rows(west, south, east, north, kinds):
-    """Union POIs by class, name and rounded position, not builder-local rowids."""
-    if not kinds:
-        return []
-    q = ','.join('?' * len(kinds))
-    out, seen = [], set()
-    for db, dedupe in _poi_sources(west, south, east, north):
-        # US state builds share ids, but independently built country sets need not.
-        sql = (f'SELECT rowid,cls,name,lon,lat FROM poi WHERE cls IN ({q}) '
-               f'AND lon BETWEEN ? AND ? AND lat BETWEEN ? AND ?'
-               f'{" AND socal(cls,lon,lat)=0" if dedupe else ""} '
-               'GROUP BY cls,name,ROUND(lon,5),ROUND(lat,5) ORDER BY rowid LIMIT 2000')
-        for id_, cls, name, lon, lat in db.execute(sql, (*kinds, west, east, south, north)):
-            key = (cls, name, round(lon, 5), round(lat, 5))
-            if key not in seen:
-                seen.add(key)
-                out.append((cls, name, lon, lat))
-                if len(out) == 2000:
-                    return out
-    return out
+def _service_rows(west, south, east, north, kinds, nearest=None, limit=2000):
+    """Preserve row identity within a set; compare metric positions only across sets."""
+    return _ranked_rows(_service_queries(west,south,east,north,kinds),
+                        'cls,name,lon,lat', 'lat,lon', nearest, limit)
 
 
 def pins(west, south, east, north, zoom, kinds):
@@ -1258,29 +1398,36 @@ def pins(west, south, east, north, zoom, kinds):
 
 @functools.lru_cache(maxsize=256)
 def _pins(west, south, east, north, cx, cy, kinds, version):
+    with _group_store() as store:
+        return _pins_store(store, west,south,east,north,cx,cy,kinds)
+
+
+def _pins_store(store, west,south,east,north,cx,cy,kinds):
     services = [k for k in kinds if k in HELP and k not in RESOURCE_KINDS]
     resources = [k for k in kinds if k in RESOURCE_KINDS]
-    cells = {}
+    store.execute('CREATE TABLE cells(x,y,n,data,PRIMARY KEY(x,y))')
 
     def add(kind, n, sites, lat, lon, x0, x1, y0, y1, name, detail, source):
         key = (int((lon + 180) / cx), int((lat + 90) / cy))
-        c = cells.get(key)
+        saved = store.execute('SELECT data FROM cells WHERE x=? AND y=?', key).fetchone()
+        c = json.loads(saved[0]) if saved else None
         if c is None:
-            cells[key] = c = {'kinds': {}, 'count': 0, 'records': 0, 'lat': 0.0, 'lon': 0.0, 'bbox': [x0, y0, x1, y1],
+            c = {'kinds': {}, 'count': 0, 'records': 0, 'lat': 0.0, 'lon': 0.0, 'bbox': [x0, y0, x1, y1],
                               'name': name, 'detail': detail, 'source': source, 'cls': kind}
         c['lat'] += lat * sites; c['lon'] += lon * sites
         c['count'] += sites; c['records'] += n
         c['kinds'][kind] = c['kinds'].get(kind, 0) + sites
         b = c['bbox']; c['bbox'] = [min(b[0], x0), min(b[1], y0), max(b[2], x1), max(b[3], y1)]
+        store.execute('INSERT OR REPLACE INTO cells VALUES (?,?,?,?)', (*key,c['count'],json.dumps(c)))
 
-    service_rows = _service_rows(west, south, east, north, services)
-    resource_groups = _resource_groups(west, south, east, north, resources, cx, cy)
-    for k, name, lo, la in service_rows:
-        add(k, 1, 1, la, lo, lo, lo, la, la, name or '', {}, '')
-    for k, n, la, lo, x0, x1, y0, y1, name, detail, source, sites in resource_groups:
-        add(k, n, sites, la, lo, x0, x1, y0, y1, name or '', json.loads(detail or '{}') if sites == 1 else {}, source or '')
+    for k,n,la,lo,x0,x1,y0,y1,name in _service_groups(west,south,east,north,services,cx,cy):
+        add(k,n,n,la,lo,x0,x1,y0,y1,name or '',{},'')
+    for k,n,la,lo,x0,x1,y0,y1,name,detail,source,sites in _resource_group_sources(west,south,east,north,resources,cx,cy):
+        add(k,n,sites,la,lo,x0,x1,y0,y1,name or '',json.loads(detail or '{}') if sites == 1 else {},source or '')
     out = []
-    for c in cells.values():
+    total, groups = store.execute('SELECT COALESCE(SUM(n),0),COUNT(*) FROM cells').fetchone()
+    for raw, in store.execute('SELECT data FROM cells ORDER BY n DESC LIMIT 2500'):
+        c = json.loads(raw)
         c['lat'] /= c['count']; c['lon'] /= c['count']
         single = c['count'] == 1
         if single:
@@ -1293,9 +1440,7 @@ def _pins(west, south, east, north, cx, cy, kinds, version):
         c['spot'] = c['count'] > 1 and c['bbox'][2] - c['bbox'][0] < 1e-4 and c['bbox'][3] - c['bbox'][1] < 1e-4
         out.append(c)
     out.sort(key=lambda c: -c['count'])
-    total = sum(c['count'] for c in out)
-    capped = len(service_rows) >= 2000 or sum(r[1] for r in resource_groups) >= 2000
-    return {'points': out[:2500], 'sites': total, 'truncated': capped or len(out) > 2500, 'cell': [cx, cy]}
+    return {'points': out, 'sites': total, 'truncated': groups > 2500, 'cell': [cx, cy]}
 
 
 def dedupe_named(rows):
@@ -1318,9 +1463,12 @@ def members(west, south, east, north, kinds, lat, lon, limit=60):
     resources = [k for k in kinds if k in RESOURCE_KINDS]
     rows = []
     eps = 1e-4  # the R-tree keeps float32 bounds (~1e-5° error)
+    service_rows = _service_rows(west-eps,south-eps,east+eps,north+eps,services)
+    resource_rows = _resource_rows(west-eps,south-eps,east+eps,north+eps,resources)
+    capped = service_rows.capped or resource_rows.capped
     rows += [{'cls': c, 'label': HELP.get(c, c), 'name': n or '', 'lon': x, 'lat': y, 'summary': '', 'detail': {}, 'source': ''}
-             for c, n, x, y in _service_rows(west - eps, south - eps, east + eps, north + eps, services)]
-    for id_, k, n, y, x, d, src, source_id in _resource_rows(west - eps, south - eps, east + eps, north + eps, resources):
+             for c, n, x, y in service_rows]
+    for id_, k, n, y, x, d, src, source_id in resource_rows:
         detail = json.loads(d or '{}')
         rows.append({'cls': k, 'label': HELP[k], 'name': n or '', 'lat': y, 'lon': x, 'detail': detail,
                      'summary': _resource_summary(k, detail), 'source': src or ''})
@@ -1329,7 +1477,7 @@ def members(west, south, east, north, kinds, lat, lon, limit=60):
         r['km'], r['dir'] = haversine(lat, lon, r['lat'], r['lon'])
     rows.sort(key=lambda r: str(r['detail'].get('WeekOfPlantStart') or ''), reverse=True)  # newest stocking first at one spot
     rows.sort(key=lambda r: round(r['km'], 3))
-    return {'items': rows[:limit], 'total': len(rows), 'capped': len(rows) >= 2000}
+    return {'items': rows[:limit], 'total': len(rows), 'capped': capped or len(rows) >= 2000}
 
 
 def near(lat, lon, classes, limit=8):
@@ -1341,7 +1489,7 @@ def near(lat, lon, classes, limit=8):
             continue
         d, rows = .02, []
         while d < 1.5 and len(rows) < limit:
-            rows = _service_rows(lon - d, lat - d, lon + d, lat + d, [cls])
+            rows = _service_rows(lon - d, lat - d, lon + d, lat + d, [cls], (lat,lon), limit)
             d *= 2
         for c, name, x, y in rows:
             dist, brg = haversine(lat, lon, y, x)

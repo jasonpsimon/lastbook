@@ -33,7 +33,26 @@ class MapSetsTest(unittest.TestCase):
         self.assertEqual([s.name for s in map_sets.installed_geo_dirs(self.lib)], ['alpha', 'beta'])
 
 
+    def worker(self, call, *args):
+        """A deadlocked query fails this test instead of hanging unittest shutdown."""
+        import threading
+        from concurrent.futures import Future
+        future = Future()
+        def run():
+            try:
+                future.set_result(call(*args))
+            except BaseException as error:
+                future.set_exception(error)
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        def joined():
+            thread.join(timeout=6)
+            self.assertFalse(thread.is_alive(), 'map reader/remover deadlocked')
+        self.addCleanup(joined)
+        return future
+
     def database(self, name, filename='national.sqlite'):
+
         path = self.lib / 'derived/geo/maps' / name / 'derived/geo' / filename
         with sqlite3.connect(path) as db:
             db.execute('CREATE TABLE item(id INTEGER PRIMARY KEY, value TEXT)')
@@ -51,12 +70,11 @@ class MapSetsTest(unittest.TestCase):
         with self.assertRaises(sqlite3.OperationalError):
             db.execute('DELETE FROM item')
         with concurrent.futures.ThreadPoolExecutor(1) as pool:
-            other = pool.submit(map_sets.connection, self.lib, a).result()
+            other = pool.submit(map_sets.connection, self.lib, a).result(timeout=5)
         self.assertIsNot(other, db)
         self.registry({'alpha': {}})
-        self.assertIsNot(db, map_sets.connection(self.lib, a))
-        with self.assertRaises(sqlite3.ProgrammingError):
-            db.execute('SELECT 1')
+        self.assertIs(db, map_sets.connection(self.lib, a))
+        self.assertEqual(db.execute('SELECT 1').fetchone(), (1,))
 
     def test_union_and_raster_fallback(self):
         from engine import map_sets
@@ -255,17 +273,19 @@ class MapSetsTest(unittest.TestCase):
             return db
         with mock.patch.object(map_sets.sqlite3, 'connect', side_effect=track):
             with ThreadPoolExecutor(1) as pool:
-                db = pool.submit(query).result()
+                db = pool.submit(query).result(timeout=5)
                 self.assertTrue(handles)
-                self.assertTrue(all(h.closed for h in handles), 'idle worker still holds SQLite files')
-                with map_sets.releasing(self.lib):
-                    with self.assertRaises(sqlite3.ProgrammingError):
-                        db.execute('SELECT 1')
-                    # Model Windows: rmtree is allowed only after ALL worker handles closed.
-                    self.assertTrue(all(h.closed for h in handles))
-                    shutil.rmtree(path.parents[2])
+                self.assertFalse(all(h.closed for h in handles), 'read connection was not cached')
+                def remove():
+                    with map_sets.releasing(self.lib):
+                        with self.assertRaises(sqlite3.ProgrammingError):
+                            db.execute('SELECT 1')
+                        # Model Windows: rmtree is allowed only after ALL worker handles closed.
+                        self.assertTrue(all(h.closed for h in handles))
+                        shutil.rmtree(path.parents[2])
+                self.worker(remove).result(timeout=5)
                 self.registry({'beta': {}})
-                self.assertIsNone(pool.submit(map_sets.connection, self.lib, path).result())
+                self.assertIsNone(pool.submit(map_sets.connection, self.lib, path).result(timeout=5))
         self.assertFalse(path.exists())
 
     def test_poi_content_dedupes_overlap_without_colliding_rowids(self):
@@ -321,17 +341,18 @@ class MapSetsTest(unittest.TestCase):
         with mock.patch.object(server.lastbook_paths, 'DATA', self.lib):
             args = (-96, 38, -94, 40)
             self.assertEqual(len(server._service_rows(*args, ['hospital'])), 2000)
-            with mock.patch.object(map_sets._ReadOnly, 'execute', autospec=True, side_effect=map_sets._ReadOnly.execute) as query:
+            with mock.patch.object(map_sets._ReadOnly, 'rows', autospec=True, side_effect=map_sets._ReadOnly.rows) as query:
                 self.assertEqual(len(server._service_rows(*args, ['hospital'])), 2000)
                 self.assertEqual(len(server._resource_rows(*args, ['mineral'])), 2000)
             selects = [call.args[1] for call in query.call_args_list if ' WHERE ' in call.args[1]]
             self.assertGreaterEqual(len(selects), 2)
             for sql in selects:
-                self.assertIn('GROUP BY', sql)
-                self.assertIn('LIMIT 2000', sql)
+                self.assertIn('LIMIT ?', sql)
             self.assertTrue(server.members(*args, ['hospital', 'mineral'], 39, -95)['capped'])
-            self.assertTrue(server.pins(*args, 8, ['hospital', 'mineral'])['truncated'])
-            self.assertTrue(server.resource_view(*args, 8, ['mineral'])['truncated'])
+            self.assertEqual(server.pins(*args, 8, ['hospital', 'mineral'])['sites'], 8420)
+            self.assertFalse(server.pins(*args, 8, ['hospital', 'mineral'])['truncated'])
+            self.assertEqual(server.resource_view(*args, 8, ['mineral'])['records'], 4210)
+            self.assertFalse(server.resource_view(*args, 8, ['mineral'])['truncated'])
 
     def test_combined_distant_bounds_do_not_frame_most_of_the_world(self):
         import server
@@ -397,6 +418,167 @@ class MapSetsTest(unittest.TestCase):
         self.assertIn('Detailed maps:', text)
         self.assertNotIn('name="mapact"', text)
         self.assertIn('All installed maps are drawn together.', text)
+
+    def dense_fixture(self, name='alpha', count=2105, same_name=False):
+        unit = self.lib / 'derived/geo/maps' / name
+        with sqlite3.connect(unit / 'derived/geo/national.sqlite') as db:
+            db.execute('CREATE TABLE poi(id INTEGER PRIMARY KEY,cls,name,lon,lat)')
+            db.executemany('INSERT INTO poi VALUES (?,?,?,?,?)',
+                           [(i, 'hospital', 'Clinic' if same_name else f'{name}-{i}',
+                             -95 + i*.000001 if i < count else -94.98, 39) for i in range(1, count+1)])
+        atlas = unit / 'library-data/geography/resources/atlas.sqlite'
+        atlas.parent.mkdir(parents=True)
+        with sqlite3.connect(atlas) as db:
+            db.executescript('CREATE TABLE resource(id INTEGER PRIMARY KEY,kind,name,lat,lon,detail,source,source_id); '
+                             'CREATE VIRTUAL TABLE spatial USING rtree(id,minx,maxx,miny,maxy);')
+            for i in range(1, count+1):
+                x = -95 + i*.000001 if i < count else -94.98
+                db.execute('INSERT INTO resource VALUES (?,?,?,?,?,?,?,?)',
+                           (i, 'mineral', str(i), 39, x, '{}', name, str(i)))
+                db.execute('INSERT INTO spatial VALUES (?,?,?,?,?)', (i, x,x,39,39))
+
+    def server_library(self):
+        import server
+        from contextlib import ExitStack
+        from unittest import mock
+        stack = ExitStack()
+        stack.enter_context(mock.patch.object(server, 'HERE', self.lib))
+        stack.enter_context(mock.patch.object(server.lastbook_paths, 'DATA', self.lib))
+        return stack
+
+    def test_nearest_ranks_before_limit_in_each_map(self):
+        import server
+        self.dense_fixture()
+        self.dense_fixture('beta')
+        with self.server_library():
+            self.assertEqual(server.near(39, -94.98, ['hospital'], 1)[0]['km'], 0)
+            self.assertEqual(server.resource_near(39, -94.98, 'mineral', 1)[0]['km'], 0)
+
+    def test_nearest_named_deduplication_does_not_hide_next_location(self):
+        import server
+        path = self.lib / 'derived/geo/maps/alpha/derived/geo/national.sqlite'
+        with sqlite3.connect(path) as db:
+            db.execute('CREATE TABLE poi(id INTEGER PRIMARY KEY,cls,name,lon,lat)')
+            db.executemany('INSERT INTO poi VALUES (?,?,?,?,?)',
+                           [(i,'hospital','Clinic',-95+i*.000001,39) for i in range(1,201)] +
+                           [(201,'hospital','Other clinic',-94.99,39)])
+        with self.server_library():
+            self.assertEqual([p['name'] for p in server.near(39,-95,['hospital'],2)], ['Clinic','Other clinic'])
+
+    def test_resource_view_keeps_upstream_crop_grid(self):
+        import server
+        unit = self.lib / 'derived/geo/maps/alpha'
+        atlas = unit / 'derived/geo/crops.sqlite'
+        with sqlite3.connect(atlas) as db:
+            db.executescript('CREATE TABLE resource(id INTEGER PRIMARY KEY,kind,name,lat,lon,detail,source,source_id); '
+                             'CREATE VIRTUAL TABLE spatial USING rtree(id,minx,maxx,miny,maxy);')
+            for i, x in enumerate((0.1,0.8),1):
+                db.execute('INSERT INTO resource VALUES (?,?,?,?,?,?,?,?)',
+                           (i,'orchard',str(i),0,x,'{}','crop',str(i)))
+                db.execute('INSERT INTO spatial VALUES (?,?,?,?,?)',(i,x,x,0,0))
+        with self.server_library():
+            self.assertEqual(len(server.resource_view(-1,-1,2,1,8,['orchard'])['points']), 2)
+
+    def test_clusters_aggregate_all_records_before_limit(self):
+        import server
+        self.dense_fixture(count=6001)
+        self.dense_fixture('beta', count=3001)
+        with self.server_library():
+            for kinds, count in [(['hospital'], 9002), (['mineral'], 9002), (['hospital','mineral'], 18004)]:
+                r = server.pins(-96,38,-94,40,8,kinds)
+                self.assertEqual(r['sites'], count)
+                self.assertFalse(r['truncated'])
+            r = server.resource_view(-96,38,-94,40,8,['mineral'])
+            self.assertEqual(r['records'], 9002)
+            self.assertFalse(r['truncated'])
+
+    def test_members_preserves_source_cap_after_named_deduplication(self):
+        import server
+        self.dense_fixture(same_name=True)
+        with self.server_library():
+            r = server.members(-96,38,-94,40,['hospital'],39,-95)
+            self.assertLess(r['total'], 2000)
+            self.assertTrue(r['capped'])
+
+    def test_same_map_submetre_unnamed_pois_remain_distinct(self):
+        import server
+        path = self.lib / 'derived/geo/maps/alpha/derived/geo/national.sqlite'
+        with sqlite3.connect(path) as db:
+            db.execute('CREATE TABLE poi(id INTEGER PRIMARY KEY,cls,name,lon,lat)')
+            db.executemany('INSERT INTO poi VALUES (?,?,?,?,?)',
+                           [(1,'drinking_water','',10.000001,40), (2,'drinking_water','',10.000004,40)])
+        with self.server_library():
+            self.assertEqual(len(server._service_rows(9,39,11,41,['drinking_water'])), 2)
+            self.assertEqual(server.pins(9,39,11,41,14,['drinking_water'])['sites'], 2)
+
+    def test_cross_map_deduplication_cannot_consume_two_rows_from_one_set(self):
+        import server
+        for name, xs in [('alpha',[10.000001]), ('beta',[10.000001,10.000004]), ('gamma',[10.000001,10.000004])]:
+            unit = self.lib / 'derived/geo/maps' / name
+            (unit / 'derived/geo').mkdir(parents=True,exist_ok=True)
+            (unit / 'map-set.json').write_text(json.dumps({'name':name}),encoding='utf-8')
+            with sqlite3.connect(unit / 'derived/geo/national.sqlite') as db:
+                db.execute('CREATE TABLE poi(id INTEGER PRIMARY KEY,cls,name,lon,lat)')
+                db.executemany('INSERT INTO poi VALUES (?,?,?,?,?)',
+                               [(i,'drinking_water','',x,40) for i,x in enumerate(xs,1)])
+        self.registry({'alpha':{},'beta':{},'gamma':{}})
+        with self.server_library():
+            self.assertEqual(len(server._service_rows(9,39,11,41,['drinking_water'])), 2)
+            self.assertEqual(server.pins(9,39,11,41,14,['drinking_water'])['sites'], 2)
+
+    def test_cross_map_metric_deduplication_crosses_rounding_boundary(self):
+        import server
+        for name, x in [('alpha', -95.40000499), ('beta', -95.40000501)]:
+            with sqlite3.connect(self.lib / 'derived/geo/maps' / name / 'derived/geo/national.sqlite') as db:
+                db.execute('CREATE TABLE poi(id INTEGER PRIMARY KEY,cls,name,lon,lat)')
+                db.executemany('INSERT INTO poi VALUES (?,?,?,?,?)',
+                               [(1,'hospital','shared',x,39), (2,'hospital','separate',x + (0 if name=='alpha' else .00004),39)])
+        with self.server_library():
+            self.assertEqual(len(server._service_rows(-96,38,-94,40,['hospital'])), 3)
+            self.assertEqual(server.pins(-96,38,-94,40,8,['hospital'])['sites'], 3)
+
+    def test_unrelated_read_completes_during_active_query(self):
+        from engine import map_sets
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        path = self.database('alpha', 'terrain.sqlite')
+        started, release = threading.Event(), threading.Event()
+        def pause():
+            started.set()
+            self.assertTrue(release.wait(5))
+            return 1
+        def slow():
+            db = map_sets.connection(self.lib, path)
+            db.create_function('pause', 0, pause)
+            return db.execute('SELECT pause()').fetchone()
+        pending = self.worker(slow)
+        self.assertTrue(started.wait(5))
+        tile = self.worker(map_sets.first_tile, self.lib, 'terrain.sqlite',12,1,2)
+        try:
+            self.assertEqual(tile.result(timeout=1), b'alpha')
+        finally:
+            release.set()
+        self.assertEqual(pending.result(timeout=5), (1,))
+
+    def test_removing_beta_keeps_acquired_alpha_handle_usable(self):
+        from engine import map_sets
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        path = self.database('alpha')
+        self.database('beta')
+        acquired, resume = threading.Event(), threading.Event()
+        def query():
+            db = map_sets.connection(self.lib, path)
+            acquired.set()
+            self.assertTrue(resume.wait(5))
+            return db.execute('SELECT value FROM item WHERE id=2').fetchone()
+        pending = self.worker(query)
+        self.assertTrue(acquired.wait(5))
+        try:
+            self.worker(install.remove_map, self.lib, 'beta').result(timeout=5)
+        finally:
+            resume.set()
+        self.assertEqual(pending.result(timeout=5), ('alpha',))
 
 
 if __name__ == '__main__':
