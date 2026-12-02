@@ -16,6 +16,7 @@ import re
 import shutil
 import stat
 import sys
+import threading
 import time
 import uuid
 import zipfile
@@ -743,11 +744,17 @@ def migrate_flat(lib):
     _save_registry(lib, {'active': name, 'maps': {name: {'label': name, 'flat': True}}})
 
 
+_remove_registry_lock = threading.RLock()
+
+
 def remove_map(lib, name):
     """Release in-flight map reads before moving files, including on Windows."""
     from engine import map_sets
     with map_sets.releasing(lib, name):
-        return _remove_map(lib, name)
+        # Different set leases still mutate one maps.json. Serialize only the
+        # storage transaction, never ordinary reads or waiting for read leases.
+        with _remove_registry_lock:
+            return _remove_map(lib, name)
 
 
 def _remove_map(lib, name):

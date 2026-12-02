@@ -5,7 +5,6 @@ import json
 import math
 import sqlite3
 import threading
-import weakref
 from pathlib import Path
 
 from engine.paths import ro_uri
@@ -39,7 +38,8 @@ class _Set:
         self.readers = 0
         self.writer = False
         self.generation = 0
-        self.handles = weakref.WeakSet()
+        self.handles = set()  # removal owns every cached handle, even after thread exit
+        self.handles_lock = threading.RLock()
         self.local = threading.local()
 
     @contextmanager
@@ -69,7 +69,9 @@ class _Set:
             while self.readers:
                 self.condition.wait()
             self.generation += 1
-            for handle in list(self.handles):
+            with self.handles_lock:
+                handles = list(self.handles)
+            for handle in handles:
                 handle.close(retire=retire)
         try:
             yield
@@ -131,7 +133,7 @@ class _ReadOnly:
         self.db = None
         self.functions = {}
         self.lock = threading.RLock()
-        with self.state.condition:
+        with self.state.handles_lock:
             self.state.handles.add(self)
 
     def close(self, retire=False):
@@ -141,6 +143,8 @@ class _ReadOnly:
             if self.db is not None:
                 self.db.close()
                 self.db = None
+            with self.state.handles_lock:
+                self.state.handles.discard(self)
 
     def create_function(self, name, nargs, func, **options):
         with self.lock:
@@ -221,6 +225,17 @@ def _state(lib):
     return _read_state(lib)
 
 
+class _Connections(dict):
+    """The thread owns its cache; thread exit closes it without cyclic GC.
+
+    The set also owns the handles until close, so removal cannot miss an open
+    connection during cache teardown. Closed handles leave the strong registry.
+    """
+    def __del__(self):
+        for _, handle in self.values():
+            handle.close()
+
+
 def _read_state(lib):
     lib = Path(lib).resolve()
     token = (lib, _generations.get(lib, 0), stamp(lib / install.REGISTRY), stamp(lib / 'map-set.json'),
@@ -241,7 +256,8 @@ def _read_state(lib):
                 keep[path] = (sig, db)
             else:
                 db.close()
-        _tls.connections = keep
+        _tls.connections = _Connections(keep)
+        old.clear()  # ownership transferred, do not close retained handles
         _tls.sets = sets
         _tls.token = token
     return _tls

@@ -223,6 +223,49 @@ class MultiMapTest(unittest.TestCase):
         self.assertFalse(path.exists())
         self.assertNotIn('RJ', install.map_dirs(self.lib))
 
+    def test_concurrent_removals_cannot_resurrect_registry_entries(self):
+        import threading
+        from concurrent.futures import Future
+        make_library(self.lib)
+        for name in ('alpha','beta','gamma'):
+            install.add_map(self.lib,name,self._src(name,b'x'))
+        first_save, second_save = threading.Event(), threading.Event()
+        save = install._save_registry
+        def delayed(lib,reg):
+            if 'alpha' not in reg['maps'] and 'beta' in reg['maps']:
+                first_save.set()
+                second_save.wait(.5)  # old code lets beta commit a stale snapshot
+            save(lib,reg)
+            if 'beta' not in reg['maps']:
+                second_save.set()
+        def start(name):
+            future = Future()
+            def run():
+                try:
+                    future.set_result(install.remove_map(self.lib,name))
+                except BaseException as error:
+                    future.set_exception(error)
+            thread = threading.Thread(target=run,daemon=True)
+            thread.start()
+            return thread,future
+        with mock.patch.object(install,'_save_registry',side_effect=delayed):
+            a,af = start('alpha')
+            self.assertTrue(first_save.wait(5))
+            b,bf = start('beta')
+            try:
+                af.result(timeout=5)
+                bf.result(timeout=5)
+            finally:
+                second_save.set()
+                a.join(timeout=5)
+                b.join(timeout=5)
+            self.assertFalse(a.is_alive() or b.is_alive(), 'concurrent removal deadlocked')
+        self.assertEqual(install._registry(self.lib)['maps'], {'gamma':{'label':'gamma'}})
+        self.assertEqual(install._registry(self.lib)['active'], 'gamma')
+        self.assertEqual(install.map_dirs(self.lib), {'gamma'})
+        for name in ('alpha','beta'):
+            self.assertFalse((self.lib / 'derived/geo/maps' / name / 'map-set.json').exists())
+
     def test_included_pack_map_cannot_be_removed(self):
         make_library(self.lib, 'CA')
         (self.lib / 'pack.json').write_text('{"map":"CA"}')
