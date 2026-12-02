@@ -1205,50 +1205,56 @@ def _resource_queries(west, south, east, north, kinds):
 
 def _ranked_rows(queries, columns, coordinates, nearest=None, limit=2000):
     out = _MapRows()
-    for db, where, args in queries:
-        if nearest is not None:
-            lat, lon = nearest
+    if nearest is not None:
+        import heapq
+        lat, lon = nearest
+        def ranked(index, db, where, args):
             db.create_function('map_distance', 2, lambda y,x: haversine(lat,lon,y,x)[0], deterministic=True)
-            order = ' ORDER BY map_distance(%s)' % coordinates
-            take = max(64, limit * 4)
-        else:
-            order = ''
-            take = limit - len(out) + 1  # sentinel, before any name/display deduplication
-        if nearest is None:
-            out.extend(_query_rows(db, 'SELECT ' + columns + ' ' + where + ' LIMIT ?', (*args,take)))
-        else:
-            selected, fish, offset = [], set(), 0
-            while len(selected) < limit:
-                batch = list(_query_rows(db, 'SELECT ' + columns + ' ' + where + order + ' LIMIT ? OFFSET ?',
+            take, offset = max(64,limit*4), 0
+            while True:
+                batch = list(_query_rows(db, 'SELECT ' + columns + ',map_distance(' + coordinates + ') '
+                                         + where + ' ORDER BY map_distance(' + coordinates + '),r.id LIMIT ? OFFSET ?',
                                          (*args,take,offset)))
                 for row in batch:
-                    if columns.startswith('cls'):
-                        c,n,x,y = row
-                        # Match the public named-place deduper before spending top-k slots.
-                        if n and any(n.lower() == old[1].lower() and abs(y-old[3]) < .0007
-                                     and abs(x-old[2]) < .0009 for old in selected if old[1]):
-                            continue
-                    elif row[1] == 'fish_stocking':
-                        key = (row[2],round(row[3],3),round(row[4],3),json.loads(row[5]).get('FishType'))
-                        if key in fish:
-                            continue
-                        fish.add(key)
-                    selected.append(row)
-                    if len(selected) == limit:
-                        break
+                    yield row[-1],index,row[:-1]
                 if len(batch) < take:
-                    break
+                    return
                 offset += take
-            out.extend(selected)
-        if nearest is None and len(out) > limit:
+        # Consume discovery before starting streams so each source's overlap
+        # callback is installed. Keep fetching until the global display limit,
+        # not a prefix full of duplicate stocking records, has been filled.
+        streams = [ranked(i,db,where,args) for i,(db,where,args) in enumerate(queries)]
+        fish, accepted, used = {}, [], set()
+        for _,index,row in heapq.merge(*streams):
+            if row[1] == 'fish_stocking':
+                key = (row[2],round(row[3],3),round(row[4],3),json.loads(row[5]).get('FishType'))
+                local = fish.setdefault(index,set())
+                if key in local:
+                    continue
+                local.add(key)  # preserve the upstream per-map lake/species display key
+                duplicate = False
+                for j,(old_index,old_key,old) in enumerate(accepted):
+                    if old_index == index or (index,j) in used:
+                        continue
+                    if (key[0] == old_key[0] and key[3] == old_key[3]
+                            and haversine(row[3],row[4],old[3],old[4])[0]*1000 <= 1):
+                        used.add((index,j))
+                        duplicate = True
+                        break
+                if duplicate:
+                    continue
+                accepted.append((index,key,row))
+            out.append(row)
+            if len(out) == limit:
+                break
+        return out
+    for db, where, args in queries:
+        take = limit - len(out) + 1  # sentinel, before any name/display deduplication
+        out.extend(_query_rows(db, 'SELECT ' + columns + ' ' + where + ' LIMIT ?', (*args,take)))
+        if len(out) > limit:
             out.capped = True
             del out[limit:]
             break
-    if nearest is not None:
-        # Per-source SQL top-k bounds Python memory without dropping later maps.
-        y, x = (3,2) if columns.startswith('cls') else (3,4)
-        out.sort(key=lambda r: haversine(nearest[0],nearest[1],r[y],r[x])[0])
-        del out[limit:]
     return out
 
 
@@ -1279,12 +1285,17 @@ def _service_groups(west, south, east, north, kinds, cx, cy):
 
 
 def _resource_group_sources(west, south, east, north, kinds, cx, cy, crop_grid=True):
-    # Fish site identity is the lake name, not the stocking-record id. Merge
-    # named-site summaries across maps before adding site counts to a cell.
+    # Preserve the upstream name/cell grouping inside each map. Only merge those
+    # local summaries across maps when their names and metric positions match.
     with _group_store() as store:
         store.execute('CREATE TABLE sites(k,x,y,site,n,sites,lat,lon,x0,x1,y0,y1,name,detail,source,'
                       'PRIMARY KEY(k,x,y,site))')
-        for db, where, args in _resource_queries(west,south,east,north,kinds):
+        store.executescript('CREATE TABLE fish(id INTEGER PRIMARY KEY,name,lat,lon,x,y,site);'
+                            'CREATE INDEX fish_position ON fish(name,lat,lon);'
+                            'CREATE TABLE used(id,origin,PRIMARY KEY(id,origin));')
+        store.create_function('site_metres',4,lambda y,x,yy,xx: haversine(y,x,yy,xx)[0]*1000,
+                              deterministic=True)
+        for origin, (db, where, args) in enumerate(_resource_queries(west,south,east,north,kinds)):
             g = ("CASE WHEN r.kind IN ('orchard','vineyard','berries','perennial_veg') AND ? > 1e-5 THEN 3 ELSE 1 END"
                  if crop_grid else '1')
             # _resource_queries has already collapsed nonempty source keys;
@@ -1299,14 +1310,39 @@ def _resource_group_sources(west, south, east, north, kinds, cx, cy, crop_grid=T
             grid = (cx,cx,cy,cx) if crop_grid else (cx,cy)
             for row in _query_rows(db,sql,(*grid,*args)):
                 k,n,lat,lon,x0,x1,y0,y1,name,detail,source,sites,x,y,site = row
+                if k == 'fish_stocking':
+                    dy = 1 / 111000
+                    dx = dy / max(.01,math.cos(math.radians(lat)))
+                    windows = tuple(value for shift in (-360,0,360)
+                                    for value in (lon-dx+shift,lon+dx+shift))
+                    match = store.execute(
+                        'SELECT id,x,y,site,lon FROM fish WHERE name IS ? AND lat BETWEEN ? AND ? '
+                        'AND (lon BETWEEN ? AND ? OR lon BETWEEN ? AND ? OR lon BETWEEN ? AND ?) '
+                        'AND site_metres(lat,lon,?,?)<=1 '
+                        'AND NOT EXISTS(SELECT 1 FROM used WHERE used.id=fish.id AND origin=?) '
+                        'ORDER BY id LIMIT 1', (name,lat-dy,lat+dy,*windows,lat,lon,origin)).fetchone()
+                    if match:
+                        id_,x,y,site,anchor_lon = match
+                        # Average seam copies near +/-180, never at Greenwich.
+                        lon += 360 * round((anchor_lon-lon)/360)
+                    else:
+                        site = f'{origin}:{site}'
+                        id_ = store.execute('INSERT INTO fish(name,lat,lon,x,y,site) VALUES (?,?,?,?,?,?)',
+                                            (name,lat,lon,x,y,site)).lastrowid
+                    # One map cannot consume two local summaries into one site.
+                    store.execute('INSERT INTO used VALUES (?,?)', (id_,origin))
                 store.execute('INSERT INTO sites VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) '
                               'ON CONFLICT(k,x,y,site) DO UPDATE SET n=n+excluded.n,'
                               "sites=CASE WHEN k='fish_stocking' THEN 1 ELSE sites+excluded.sites END,"
                               'lat=lat+excluded.lat,lon=lon+excluded.lon,x0=MIN(x0,excluded.x0),'
                               'x1=MAX(x1,excluded.x1),y0=MIN(y0,excluded.y0),y1=MAX(y1,excluded.y1)',
                               (k,x,y,site,n,sites,lat*n,lon*n,x0,x1,y0,y1,name,detail,source))
-        yield from store.execute('SELECT k,SUM(n),SUM(lat)/SUM(n),SUM(lon)/SUM(n),MIN(x0),MAX(x1),'
-                                 'MIN(y0),MAX(y1),name,detail,source,SUM(sites) FROM sites GROUP BY k,x,y')
+        for row in store.execute('SELECT k,SUM(n),SUM(lat)/SUM(n),SUM(lon)/SUM(n),MIN(x0),MAX(x1),'
+                                 'MIN(y0),MAX(y1),name,detail,source,SUM(sites) FROM sites GROUP BY k,x,y'):
+            lon = row[3]
+            if lon < -180 or lon > 180:
+                row = (*row[:3],(lon+180)%360-180,*row[4:])
+            yield row
 
 
 def _resource_groups(west, south, east, north, kinds, cx, cy):
@@ -1327,8 +1363,6 @@ def resource_near(lat, lon, cls, limit):
     radius, rows = .15, []
     while radius <= 19.2:
         rows = _resource_rows(lon-radius, lat-radius, lon+radius, lat+radius, [cls], (lat,lon), limit)
-        if cls == 'fish_stocking':
-            rows = list({(r[2], round(r[3], 3), round(r[4], 3), json.loads(r[5]).get('FishType')): r for r in rows}.values())
         if len(rows) >= limit:
             break
         radius *= 2

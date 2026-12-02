@@ -387,6 +387,32 @@ class MapSetsTest(unittest.TestCase):
             self.assertEqual(server.pins(-96,38,-94,40,8,['mineral'])['sites'], 2)
             self.assertEqual(server.members(-96,38,-94,40,['mineral'],39,-95)['total'], 2)
 
+    def test_fish_nearest_cross_map_duplicates_do_not_consume_slots(self):
+        import server
+        # Duplicate-heavy SQL batches must continue until the display limit.
+        for name in ('alpha', 'beta'):
+            rows = [
+                (i + 1, 'fish_stocking', f'Lake {i:03}', 39, -95 + i * .001,
+                 '{"FishType":"Trout"}', 'survey', f'{name}-{i}')
+                for i in range(70)]
+            rows += [(i + 100, 'fish_stocking', 'Lake 000', 39, -95,
+                      '{"FishType":"Trout"}', 'survey', f'{name}-repeat-{i}')
+                     for i in range(300)]
+            self.resource_fixture(name, rows)
+        with self.server_library():
+            for limit in (2, 65):
+                with self.subTest(limit=limit):
+                    self.assertEqual([p['name'] for p in server.resource_near(39,-95,'fish_stocking',limit)],
+                                     [f'Lake {i:03}' for i in range(limit)])
+
+    def test_fish_nearest_keeps_separate_same_name_cross_map_locations(self):
+        import server
+        for name, lon in [('alpha',-95), ('beta',-94.99998)]:
+            self.resource_fixture(name, [(1,'fish_stocking','Lake',39,lon,
+                                          '{"FishType":"Trout"}','survey',name)])
+        with self.server_library():
+            self.assertEqual(len(server.resource_near(39,-95,'fish_stocking',2)), 2)
+
     def test_fish_records_across_maps_count_one_named_location(self):
         import server
         for name, source_id in [('alpha','first'),('beta','second')]:
@@ -403,6 +429,66 @@ class MapSetsTest(unittest.TestCase):
             self.assertEqual(pins['points'][0]['records'], 2)
             self.assertEqual(pins['points'][0]['name'], 'Lake')
             self.assertEqual(pins['points'][0]['detail'], {'FishType':'Trout'})
+
+    def test_fish_same_name_separate_maps_are_separate_sites(self):
+        import server
+        for name, lat, lon in [('alpha',39.01,-94.99), ('beta',39.02,-94.98)]:
+            self.resource_fixture(name, [(1,'fish_stocking','Clear Lake',lat,lon,
+                                          '{"FishType":"Trout"}','survey',name)])
+        with self.server_library():
+            view = server.resource_view(-96,38,-94,40,8,['fish_stocking'])
+            self.assertEqual(view['records'], 2)
+            self.assertEqual(sum(p['count'] for p in view['points']), 2)
+            self.assertEqual(view['points'][0]['name'], '2 locations')
+            self.assertEqual(server.pins(-96,38,-94,40,8,['fish_stocking'])['sites'], 2)
+
+    def test_fish_cross_map_site_identity_is_metric_and_wraps(self):
+        import server
+        from engine import map_sets
+        cases = [(39,-95,39,-94.999999,1),  # same place, under 1 metre
+                 (39,-95,39,-94.99998,2),  # different place, over 1 metre
+                 (0,179.999999,0,-179.999999,1),  # cross the seam
+                 (39,-95,39,-95,2)]  # different names never merge
+        for index, (lat,lon,y,x,sites) in enumerate(cases):
+            with self.subTest(case=index):
+                paths = []
+                for name, yy, xx in [('alpha',lat,lon), ('beta',y,x)]:
+                    paths.append(self.resource_fixture(name, [(1,'fish_stocking',
+                        'Other lake' if index == 3 and name == 'beta' else 'Lake',yy,xx,
+                        '{"FishType":"Trout"}','survey',name)]))
+                try:
+                    with self.server_library():
+                        view = server.resource_view(-180,-1 if lat == 0 else 38,180,40,8,['fish_stocking'])
+                        self.assertEqual(view['records'], 2)
+                        self.assertEqual(sum(p['count'] for p in view['points']), sites)
+                        pins = server.pins(-180,-1 if lat == 0 else 38,180,40,8,['fish_stocking'])
+                        self.assertEqual(pins['sites'], sites)
+                        nearest = server._resource_rows(-180,-1 if lat == 0 else 38,180,40,
+                                                        ['fish_stocking'],(lat,lon),2)
+                        self.assertEqual(len(nearest), sites)
+                        if sites == 1:
+                            self.assertEqual(view['points'][0]['name'], 'Lake')
+                            self.assertEqual(view['points'][0]['detail'], {'FishType':'Trout'})
+                            self.assertLessEqual(server.haversine(lat,lon,view['points'][0]['lat'],
+                                                                 view['points'][0]['lon'])[0]*1000, 1)
+                finally:
+                    map_sets.close_all(self.lib)
+                    for path in paths:
+                        path.unlink()
+
+    def test_fish_same_map_name_grouping_keeps_upstream_behavior(self):
+        import server
+        # d7d3967 groups same-name records within a cell even at distinct coordinates.
+        self.resource_fixture('alpha', [(1,'fish_stocking','Clear Lake',39.01,-94.99,
+                                        '{"FishType":"Trout"}','survey','a'),
+                                       (2,'fish_stocking','Clear Lake',39.02,-94.98,
+                                        '{"FishType":"Trout"}','survey','b')])
+        with self.server_library():
+            view = server.resource_view(-96,38,-94,40,8,['fish_stocking'])
+            self.assertEqual(view['records'], 2)
+            self.assertEqual(view['points'][0]['count'], 1)
+            self.assertEqual(view['points'][0]['name'], 'Clear Lake')
+            self.assertEqual(server.pins(-96,38,-94,40,8,['fish_stocking'])['sites'], 1)
 
     def test_outside_resource_copy_cannot_hide_viewport_candidate(self):
         import server
