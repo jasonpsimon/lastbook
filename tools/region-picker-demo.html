@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en" class="setup-page"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Lastbook region picker demo</title>
+<!-- Offline harness. The committed data script mirrors the synthetic fixture, so ordinary file: navigation
+     works without changing Chromium security flags. Query parameters:
+     ?level=world&selected=KS,MO&theme=light
+     ?level=continent&continent=north-america&theme=dark
+     ?level=country&country=US&selected=KS,MO
+     ?level=country&country=US&mode=manage&installed=KS,MO&remove=MO
+     ?regions=../web/regions.json
+     For another JSON asset, fetch works with Chromium --allow-file-access-from-files. Without that flag,
+     use the visible local file chooser, or regenerate the fallback before opening the harness:
+     python3 -c 'import json,pathlib; p="../web/regions.json"; d=json.loads(pathlib.Path("tools",p).read_text(encoding="utf-8")); pathlib.Path("tools/region-picker-demo-data.js").write_text("window.RegionPickerDemoData="+json.dumps({"path":p,"regions":d},ensure_ascii=False)+";\n",encoding="utf-8")'
+     Run the command from the repository root. No server or network is used.
+     ?test=1 runs DOM interaction checks; the result is in body[data-test] and #test-output.
+-->
+<link rel="stylesheet" href="../web/app.css"><link rel="stylesheet" href="../web/region-picker.css">
+<style>
+html.setup-page body{padding:20px 28px!important}body::before,body::after{display:none!important}
+.demo{max-width:1200px;margin:0 auto;padding:0;min-height:0}.demo-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px}.demo-head b{font:650 19px var(--display)}
+.demo-note{font-size:13px;color:var(--ink2);margin:3px 0 15px}.demo-label{font:600 11px var(--font);border:1px solid var(--line);padding:4px 9px;border-radius:999px;color:var(--ink2)}
+#file-picker{font-size:14px;margin-bottom:14px}#load-error{color:var(--stop);font-size:14px}#test-output{white-space:pre-wrap;font-size:13px}
+</style>
+<script>const params=new URLSearchParams(location.search);document.documentElement.dataset.theme=params.get('theme')||(matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light');</script>
+<script src="../web/region-picker-core.js"></script><script src="../web/region-picker.js"></script><script src="region-picker-demo-data.js"></script></head>
+<body><main class="demo"><div class="demo-head"><b>Lastbook · Map downloads</b><span class="demo-label">Offline component demo</span></div>
+<p class="demo-note">Test manifest. Kansas and Missouri sizes are measured. Other sizes and availability are examples. Fixture outlines are synthetic.</p>
+<div id="load-error" role="alert"></div><label id="file-picker" hidden>Choose the regions JSON file <input type="file" accept=".json,application/json"></label>
+<div id="picker"></div><pre id="test-output" hidden></pre></main>
+<script>
+'use strict';
+const sizes = {KS:[1251059122,2485645374],MO:[1687100160,3261927486],OK:[950000000,2100000000],NE:[830000000,1900000000],TX:[3400000000,7100000000],CO:[1200000000,2500000000],
+  'MX-CHH':[650000000,1300000000],'MX-COA':[500000000,1000000000],'BR-SP':[1900000000,4200000000],th:[1800000000,3800000000],sv:[210000000,450000000]};
+const maps = Object.entries(sizes).map(([id,[download_bytes,installed_bytes]])=>({id,title:id,kind:id.includes('-')?'region':id.length===2&&id===id.toUpperCase()?'state':'country',download_bytes,installed_bytes,available:id!=='CO'}));
+maps.push({id:'ve-car',title:'Caracas',country:'Venezuela',kind:'region',download_bytes:320000000,installed_bytes:720000000,available:true});
+const geocode = async query => {
+  const points=[{name:'Texas test point',lat:31,lon:-100},{name:'Missouri test point',lat:39,lon:-93},{name:'Kansas test point',lat:38,lon:-98},{name:'Colorado test point',lat:39,lon:-106}];
+  return points.filter(p=>p.name.toLowerCase().includes(query.trim().toLowerCase()));
+};
+let picker;
+function start(regions) {
+  picker?.destroy();
+  const split=key=>(params.get(key)||'').split(',').filter(Boolean);
+  picker=RegionPicker.mount(document.getElementById('picker'),{regions,maps,selected:split('selected'),installed:split('installed'),mode:params.get('mode')||'setup',
+    freeBytes:Number(params.get('free')||30e9),marginBytes:2e9,geocode,onChange:state=>{window.demoState=state;}});
+  window.demoPicker=picker;
+  const clickNav=id=>[...document.querySelectorAll('[data-nav]')].find(n=>n.dataset.nav===id&&!n.disabled)?.click();
+  if(params.get('level')==='continent')clickNav(params.get('continent')||'north-america');
+  if(params.get('level')==='country')clickNav(params.get('country')||'US');
+  split('remove').forEach(id=>{const node=[...document.querySelectorAll('[data-place]')].find(n=>regions.regions[n.dataset.place]?.map_ids.includes(id));node?.click();});
+  document.body.dataset.ready='true';
+  if(params.has('test'))selfTest(regions).catch(e=>{document.body.dataset.test='failed';const out=document.getElementById('test-output');out.hidden=false;out.textContent=e.stack;});
+}
+async function selfTest(regions) {
+  const root=document.getElementById('picker'), get=selector=>root.querySelector(selector);
+  const check=(ok,what)=>{if(!ok)throw Error(what);};
+  let changes=0;
+  picker.destroy();
+  picker=RegionPicker.mount(root,{regions,maps,selected:[],installed:[],freeBytes:8e9,marginBytes:0,geocode,onChange:()=>changes++});
+  const nav=id=>[...root.querySelectorAll('[data-nav]')].find(n=>n.dataset.nav===id&&!n.disabled).click();
+  const search=text=>{const n=get('input[type=search]');n.value=text;n.dispatchEvent(new Event('input',{bubbles:true}));};
+  const toggle=id=>[...root.querySelectorAll('[data-place]')].find(n=>n.dataset.place===id).click();
+  nav('north-america');check(get('.rp-heading').textContent==='North America','Continent navigation');
+  nav('US');check(get('.rp-heading').textContent==='United States','Country navigation');
+  get('[data-group="US"]').click();check(picker.state().add.length===5,'Select all available children');
+  toggle('US-MO');check(picker.state().add.length===4,'Untick only one');
+  check(get('[data-group="US"]').indeterminate,'Native indeterminate checkbox');
+  check(!picker.state().fits&&root.textContent.includes('Not enough room'),'Space refusal');
+  picker.set({selected:[],installed:[]});
+  search('sao paulo');get('[data-jump="BR-SP"]').click();
+  check(get('.rp-heading').textContent==='Brazil','Search navigates');
+  check(picker.state().add.length===0,'Search does not tick');
+  check(get('[data-row="BR-SP"]').classList.contains('rp-highlight'),'Search highlights');
+  search('caracas');get('[data-jump="map:ve-car"]').click();toggle('map:ve-car');
+  check(picker.state().add.includes('ve-car'),'Outline-free city selectable');
+  check(root.textContent.includes('Venezuela'),'Outline-free city grouped under country');
+  picker.set({selected:['KS'],installed:[]});
+  get('[data-action="neighbors"]').click();check(['MO','NE','OK'].every(id=>picker.state().add.includes(id)),'Neighbor action');
+  picker.set({selected:[],installed:[]});
+  for(const [i,text] of ['Texas','Missouri'].entries()){const n=get(`[data-route-query="${i}"]`);n.value=text;n.dispatchEvent(new Event('input',{bubbles:true}));}
+  get('[data-action="geocode"]').click();await new Promise(resolve=>setTimeout(resolve,0));
+  const toChoice=get('[data-route-choice="1"]');toChoice.value='';toChoice.dispatchEvent(new Event('change',{bubbles:true}));
+  check(get('[data-action="route"]').disabled,'Empty route choice disables add');
+  toChoice.value='0';toChoice.dispatchEvent(new Event('change',{bubbles:true}));
+  get('[data-action="route"]').click();check(['TX','OK','KS','MO'].every(id=>picker.state().add.includes(id)),'Route action');
+  picker.set({selected:[],installed:[]});
+  for(const [i,text] of ['Colorado','Missouri'].entries()){const n=get(`[data-route-query="${i}"]`);n.value=text;n.dispatchEvent(new Event('input',{bubbles:true}));}
+  get('[data-action="geocode"]').click();await new Promise(resolve=>setTimeout(resolve,0));
+  get('[data-action="route"]').click();check(!picker.state().add.includes('CO')&&get('.rp-message').textContent.includes('Colorado'),'Unavailable route place skipped');
+  picker.destroy();check(root.childElementCount===0,'Destroy clears DOM');
+  picker=RegionPicker.mount(root,{regions,maps,mode:'manage',installed:['KS','MO'],freeBytes:8e9,marginBytes:0});
+  nav('US');get('[data-shape="US-KS"]').focus();get('[data-shape="US-KS"]').dispatchEvent(new KeyboardEvent('keydown',{key:' ',bubbles:true}));
+  check(document.activeElement===get('[data-shape="US-KS"]'),'Map keyboard focus survives redraw');
+  check(picker.state().remove.includes('KS'),'Installed map click marks removal');
+  check(get('[data-shape="US-KS"]').classList.contains('remove'),'Removal striped class');
+  get('[data-shape="US-KS"]').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
+  check(picker.state().remove.length===0,'Keyboard keeps installed map');
+  const hostile=structuredClone(regions);hostile.regions['US-KS'].name='<img src=x onerror=alert(1)>';
+  picker.destroy();picker=RegionPicker.mount(root,{regions:hostile,maps,freeBytes:1e12,t:(key)=>key==='search'?'<b>Find</b>':key});
+  check(!get('img')&&!get('.rp-search b'),'Data and translation HTML are escaped');
+  const second=document.createElement('div');document.body.append(second);const other=RegionPicker.mount(second,{regions,maps,freeBytes:1e12});
+  const firstPattern=get('pattern').id;check(firstPattern!==second.querySelector('pattern').id,'Independent SVG pattern ids');other.destroy();second.remove();
+  check(changes>5,'Change callbacks');
+  document.body.dataset.test='passed';const out=document.getElementById('test-output');out.hidden=false;out.textContent='DOM checks passed: navigation, native tri-state, untick, space check, search jump without selection, highlight, city grouping, neighbors, route, skipped places, manage removal, keyboard, escaping, multiple mounts, destroy and callbacks.';
+}
+(async()=>{
+  const path=params.get('regions')||params.get('data')||'../app/tests/fixtures/regions-mini.json';
+  try {
+    const url=new URL(path,location.href);if(url.protocol!=='file:')throw Error('Use a local JSON file.');
+    let regions;
+    try {const result=await fetch(url);if(!result.ok)throw Error('Not readable');regions=await result.json();}
+    catch {if(window.RegionPickerDemoData?.path===path)regions=RegionPickerDemoData.regions;else throw Error('Choose the regions JSON file below, or regenerate the file-safe data script. See the page source comment.');}
+    start(regions);
+  } catch(e){document.getElementById('load-error').textContent=e.message;document.getElementById('file-picker').hidden=false;}
+  document.querySelector('#file-picker input').onchange=async e=>{try{start(JSON.parse(await e.target.files[0].text()));document.getElementById('load-error').textContent='';}catch(err){document.getElementById('load-error').textContent=err.message;}};
+})();
+</script></body></html>
