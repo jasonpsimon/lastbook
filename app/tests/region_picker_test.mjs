@@ -37,7 +37,7 @@ for (const [level, id] of [['world',''], ['continent','north-america'], ['countr
   const height = Math.max(...points.map(p=>p[1])) - Math.min(...points.map(p=>p[1]));
   assert(width > 500 && height > 350, id + ' fills its canvas');
   if (id === 'north-america') {
-    assert(!layout.insets.some(i => i.id === 'UM'), 'North America has no empty Other islands inset');
+    assert(!layout.insets.some(i => i.id === 'UM'), 'No empty Other islands inset');
     const canada=layout.shapes.find(s=>s.id==='CA').rings.flat();
     assert(Math.max(...canada.map(p=>p[0]))-Math.min(...canada.map(p=>p[0]))>400, 'Pacific outlying islands do not shrink North America');
   }
@@ -48,6 +48,16 @@ for (const [level, id] of [['world',''], ['continent','north-america'], ['countr
     const mainland = layout.shapes.filter(s=>!['US-AK','US-HI','US-PR'].includes(s.id)).flatMap(s=>s.rings.flat());
     assert(Math.max(...mainland.map(p=>p[0])) - Math.min(...mainland.map(p=>p[0])) > 600, 'Contiguous US is not shrunk by Alaska');
   }
+}
+const europe = C.mapLayout(real, 'continent', 'europe', 900, 520);
+const germany = europe.shapes.find(s => s.id === 'DE').rings.flat();
+assert(Math.max(...germany.map(p => p[0])) - Math.min(...germany.map(p => p[0])) >= 65,
+  'Germany is readable in Europe, not shrunk by overseas territories or eastern Russia');
+assert(europe.fitBox[2] - europe.fitBox[0] <= 90, 'Europe fit spans at most 90 degrees');
+for (const id of ['europe','asia','africa','oceania','south-america']) {
+  const layout = C.mapLayout(real, 'continent', id, 900, 520);
+  for (const [x,y] of layout.shapes.flatMap(s => s.rings.flat()))
+    assert(x >= -0.1 && x <= 900.1 && y >= -0.1 && y <= 520.1, id + ' stays in its canvas');
 }
 console.log('Real outline fit, antimeridian and US inset checks passed.');
 const regions = JSON.parse(fs.readFileSync(new URL('fixtures/regions-mini.json', import.meta.url), 'utf8'));
@@ -88,7 +98,7 @@ const manage = C.createModel({regions, maps, mode: 'manage', installed: ['KS', '
   baseNeedBytes: 50, marginBytes: 100, freeBytes: 300});
 assert.equal(manage.state().needBytes, 450);
 manage.toggle('US-KS');
-assert.deepEqual(manage.state(), {add: ['TX'], remove: ['KS'], downloadBytes: 100, diskBytes: 0, needBytes: 250, fits: true});
+assert.deepEqual(manage.state(), {add: ['TX'], remove: ['KS'], downloadBytes: 100, diskBytes: 0, needBytes: 450, fits: false});
 manage.toggle('US-KS');
 assert.deepEqual(manage.state().remove, []);
 manage.set({selected: ['MO', 'NE'], installed: ['MO']});
@@ -98,12 +108,40 @@ assert.equal(manage.triState('US-MO'), 'all');
 const duplicates = C.createModel({regions, maps, selected: ['KS', 'KS', 'CO', 'unknown'], freeBytes: 1e10, marginBytes: 0});
 assert.deepEqual(duplicates.state().add, ['KS']);
 assert.equal(duplicates.state().downloadBytes, 100);
+const locked = C.createModel({regions,maps,mode:'manage',installed:['KS'],locked:['KS']});
+locked.toggle('US-KS');
+assert.deepEqual(locked.state().remove, [], 'Bundled map cannot be removed');
+for (const freeBytes of [0,100,null,undefined]) {
+  const removal = C.createModel({regions,maps,mode:'manage',installed:['KS'],freeBytes});
+  removal.toggle('US-KS');
+  assert.equal(removal.state().needBytes,0,'Pure removal needs no staging space');
+  assert.equal(removal.state().fits,true,'Pure removal works on full disks or unknown free space');
+  removal.set({freeBytes:20,baseNeedBytes:999,marginBytes:888});
+  assert.deepEqual(removal.state().remove,['KS'],'Space updates preserve removal');
+  assert.equal(removal.state().needBytes,0);
+}
+const unknown=C.createModel({regions,maps,selected:['KS'],freeBytes:null,marginBytes:0});
+assert.equal(unknown.state().fits,null,'Unknown free space is not a refusal');
+unknown.set({freeBytes:400,baseNeedBytes:50,marginBytes:100});
+assert.equal(unknown.state().needBytes,450);
+assert.equal(unknown.state().fits,false);
+unknown.set({freeBytes:450});
+assert.equal(unknown.state().fits,true);
+locked.set({locked:[]});locked.toggle('US-KS');
+assert.deepEqual(locked.state().remove,['KS'],'Locks can be updated without a remount');
+locked.set({locked:['KS']});
+assert.deepEqual(locked.state().remove,[],'Newly locked installed map is kept');
 console.log('Region picker selection, availability, tri-state and space checks passed.');
 const wholeData=structuredClone(regions);wholeData.countries.US.map_ids=['us'];
 const whole=C.createModel({regions:wholeData,maps:[...maps,{id:'us',kind:'country',download_bytes:1,installed_bytes:2}],selected:['us'],freeBytes:1e12});
 assert.equal(whole.triState('US'),'all','A selected whole-country map covers the country');
 assert.equal(whole.renderState('US'),'selected');
 assert(whole.listIds('country','US').includes('US'));
+whole.selectAll('US', false);
+assert.deepEqual(whole.state().add, [], 'Unchecking the group also unchecks its whole-country map');
+const wholeManage=C.createModel({regions:wholeData,maps:[...maps,{id:'us'}],mode:'manage',installed:['us']});
+wholeManage.selectAll('US',false);
+assert.deepEqual(wholeManage.state().remove,['us'], 'Country group can remove an installed whole-country map');
 assert.equal(typeof m.neighbors, 'function', 'Neighbor shortcut exists');
 m.set({selected: ['KS']});
 assert.deepEqual(m.neighbors(), ['US-MO', 'US-NE', 'US-OK']);
@@ -120,6 +158,28 @@ assert(C.search(regions, 'united states').some(p => p.id === 'US-KS'));
 assert(C.search(regions, 'south america').some(p => p.id === 'BR-SP'));
 assert.equal(C.search(regions, 'not a place').length, 0);
 assert.equal(C.search(regions, '').length, 0);
+const territoryMaps = ['PR','GU','VI','AS','MP'].map(id => ({id,kind:'state'}));
+const territories = C.createModel({regions:real,maps:territoryMaps});
+for (const id of ['PR','GU','VI','AS','MP']) {
+  assert(territories.available(id), id + ' uses its US territory manifest id');
+  const hits = C.search(real, real.countries[id].name, territoryMaps).filter(p => p.name === real.countries[id].name);
+  assert.equal(hits.length, 1, id + ' is one search result');
+}
+assert(territories.available('US-PR'));
+const puertoRoute = C.route(real, {lat:25.76,lon:-80.19}, {lat:18.4655,lon:-66.1057});
+const puertoHits = puertoRoute.filter(id => ['PR','US-PR'].includes(id));
+assert.equal(puertoHits.length, 1, 'Miami to San Juan reports Puerto Rico once');
+assert(territories.available(puertoHits[0]), 'Puerto Rico is added, never also unavailable');
+const overlapping = structuredClone(real);
+for (const id of ['GU','VI','AS','MP']) {
+  overlapping.regions['US-'+id] = {...overlapping.countries[id],country:'US',map_ids:[id]};
+  const box = overlapping.countries[id].box;
+  const points = C.decodeShape(overlapping.countries[id].shape).flat();
+  const point = points.find(p => C.pointInPolygon(p,C.decodeShape(overlapping.countries[id].shape))) || [box[0],box[1]];
+  assert.equal(C.search(overlapping, overlapping.countries[id].name).filter(p => p.name===overlapping.countries[id].name).length, 1, id+' aliases deduplicate');
+  const route = C.route(overlapping,{lon:point[0],lat:point[1]},{lon:point[0],lat:point[1]});
+  assert.equal(route.filter(k => [id,'US-'+id].includes(k)).length,1,id+' overlapping route deduplicates');
+}
 console.log('Region picker neighbors, routes and accent-insensitive search passed.');
 const cityMaps = [...maps, {id: 've-car', title: 'Caracas', country: 'Venezuela', kind: 'region', download_bytes: 300, installed_bytes: 700},
   {id: 'odd-map', title: 'An island', kind: 'country', download_bytes: 20, installed_bytes: 40},

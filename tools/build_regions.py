@@ -18,7 +18,9 @@ Only ISO-coded places are included, with XK for Kosovo. Natural Earth's extra
 non-ISO disputed units are skipped, as is Mexico's unnamed MX-X01~ unit. Features
 with the same country ISO code are combined rather than overwriting one another.
 Puerto Rico remains country PR and is also US-PR, in addition to the 50 states
-and DC. European country map ids use eu-; other whole-country ids are proposals.
+and DC. Both Puerto Rico entries share manifest id PR. GU, VI, AS and MP also
+use their upper-case territory ids. European country map ids use eu-; other
+whole-country ids are proposals.
 Non-US subdivision map ids keep their upper-case ISO 3166-2 spelling.
 """
 import argparse
@@ -84,6 +86,8 @@ def bounding_box(rings):
 
 
 def map_ids(key, continent=None):
+    if key in {'PR', 'GU', 'VI', 'AS', 'MP'}:
+        return [key]
     if key.startswith('US-'):
         return [key.split('-', 1)[1]]
     if '-' in key:

@@ -7,7 +7,7 @@
     map: 'Choose places on the map or in the list.', unavailable: 'Not available yet', available: 'Available',
     otherIslands: 'Other islands', partial: 'Partly selected', count: '{n} selected', inset: 'Inset', clear: 'Remove {name}', keep: 'Keep {name}', noSelection: 'No places selected.', listNote: 'Grey places are not available yet.', selectedPlaces: 'Selected places', selectedCount: '{n} places selected', diskChange: 'Disk change', selected: 'Selected', installed: 'Installed', remove: 'Will remove', whole: 'Whole country',
     selectAll: 'Select all of {name}', neighbors: 'Add neighbouring places', route: 'Along a route',
-    routeHint: 'Adds places crossed by a direct line, not a road route.', from: 'From', to: 'To',
+    routeDisabled: 'Available after a library is installed', routeHint: 'Adds places crossed by a direct line, not a road route.', from: 'From', to: 'To',
     findPlaces: 'Find places', choosePlace: 'Choose a place', addRoute: 'Add places along this route',
     finding: 'Finding places…', noPlace: 'No place found. Try another name.', routeError: 'Could not find these places. Try again.',
     routeAdded: 'Places added: {names}.', routeSkipped: 'Not available yet: {names}.',
@@ -28,7 +28,7 @@
       const text = translated == null || translated === key ? words[key] || key : translated;
       return String(text).replace(/\{(\w+)\}/g, (_, k) => vars[k] ?? '');
     };
-    const size = b => { if (opts.formatBytes) return opts.formatBytes(b); const n = Math.abs(b); return (b < 0 ? '−' : '') + (n >= 1e9 ? (n / 1e9).toFixed(1) + ' GB' : n >= 1e6 ? (n / 1e6).toFixed(1) + ' MB' : Math.round(n) + ' B') };
+    const size = b => { if (opts.formatBytes) return opts.formatBytes(b); const n = Math.abs(b); return (b < 0 ? '−' : '') + (n >= 1e9 ? (n / 1e9).toFixed(1) + ' GB' : n >= 1e6 ? (n / 1e6).toFixed(1) + ' MB' : n >= 1e3 ? (n / 1e3).toFixed(1) + ' KB' : Math.round(n) + ' B') };
     const continents = Object.fromEntries(data.continents.map(c => [c.id, c]));
     const mapCache = new Map();
     let level = 'world', continent = '', country = '', highlight = '', message = '', destroyed = false;
@@ -67,12 +67,12 @@
     }
     const btn = (label, attrs = '') => `<button type="button" ${attrs}>${esc(label)}</button>`;
     el.classList.add('region-picker');
-    el.innerHTML = `<div class="rp-toolbar"><nav class="rp-crumbs" aria-label="${esc(t('places'))}"></nav><div class="rp-actions"><span class="rp-all"></span>${btn(t('neighbors'),'data-action="neighbors"')}<details class="rp-route"><summary>${esc(t('route'))}…</summary><div class="rp-route-box"><p class="rp-hint">${esc(t('routeHint'))}</p><div class="rp-route-fields">${['from','to'].map((key,i)=>`<div><label for="${uid}-${key}">${esc(t(key))}</label><input id="${uid}-${key}" data-route-query="${i}" autocomplete="off"><select data-route-choice="${i}" aria-label="${esc(t(key))}" hidden></select></div>`).join('')}</div>${btn(t('findPlaces'),'data-action="geocode"')}${btn(t('addRoute'),'data-action="route" disabled')}</div></details></div><div class="rp-search"><label class="rp-sr" for="${uid}-search">${esc(t('search'))}</label><input id="${uid}-search" type="search" placeholder="${esc(t('search'))}" autocomplete="off" aria-controls="${uid}-results"></div></div>
+    el.innerHTML = `<div class="rp-toolbar"><nav class="rp-crumbs" aria-label="${esc(t('places'))}"></nav><div class="rp-actions"><span class="rp-all"></span>${btn(t('neighbors'),'data-action="neighbors"')}<details class="rp-route"><summary>${esc(t('route'))}…</summary><div class="rp-route-box"><p class="rp-hint">${esc(t('routeHint'))}</p><div class="rp-route-fields">${['from','to'].map((key,i)=>`<div><label for="${uid}-${key}">${esc(t(key))}</label><input id="${uid}-${key}" data-route-query="${i}" autocomplete="off"><select data-route-choice="${i}" aria-label="${esc(t(key))}" hidden></select></div>`).join('')}</div>${btn(t('findPlaces'),'data-action="geocode"')}${btn(t('addRoute'),'data-action="route" disabled')}</div></details>${btn(t('route'),'class="rp-route-disabled" disabled hidden aria-describedby="'+uid+'-route-disabled"')}<small class="rp-route-disabled-text" id="${uid}-route-disabled" hidden></small></div><div class="rp-search"><label class="rp-sr" for="${uid}-search">${esc(t('search'))}</label><input id="${uid}-search" type="search" placeholder="${esc(t('search'))}" autocomplete="off" aria-controls="${uid}-results"></div></div>
       <div class="rp-work"><section class="rp-map-panel"><h2 class="rp-heading rp-sr" tabindex="-1"></h2><div class="rp-map"></div><div class="rp-tooltip" role="tooltip" hidden></div><div class="rp-legend"></div></section><section class="rp-list" aria-label="${esc(t('places'))}"><div class="rp-list-head"></div><div class="rp-list-body"></div><div id="${uid}-results" class="rp-results" hidden></div><p class="rp-list-note">${esc(t('listNote'))}</p></section></div><p class="rp-message" role="status" aria-live="polite"></p><footer class="rp-footer" tabindex="-1" aria-live="polite"></footer>`;
     function checkbox(id, group = false) {
       const checked = group ? model.triState(id) === 'all' : model.chosen(id);
-      const enabled = group ? model.leafIds(id).some(model.actionable) : model.actionable(id);
-      const locked = !group && opts.mode !== 'manage' && model.isInstalled(id);
+      const enabled = group ? model.leafIds(id).some(model.actionable) || model.actionable(id) : model.actionable(id);
+      const locked = !group && (opts.mode !== 'manage' && model.isInstalled(id) || (opts.locked || []).includes(model.mapId(id)));
       return `<input type="checkbox" id="${uid}-check-${group?'group-':''}${esc(id)}" aria-label="${esc((model.places[id]||continents[id]).name)}" data-${group ? 'group' : 'place'}="${esc(id)}" data-focus="${group ? 'group:' : 'place:'}${esc(id)}"${checked ? ' checked' : ''}${!enabled || locked ? ' disabled' : ''}>`;
     }
     function selectionCount(id) { return new Set([...model.leafIds(id),id].filter(model.chosen).map(model.mapId)).size }
@@ -118,18 +118,30 @@
         const id=shape.id, p=model.places[id], group=!!p.children?.length, state=model.renderState(id);
         const drill=level==='world'||level==='extra'||level==='continent'&&group;
         const can=drill||model.actionable(id), paint={unavailable:'off',remove:'remove',partial:'partial'}[state];
-        const total=model.leafIds(id).filter(model.available).map(model.sizes).reduce((a,s)=>({downloadBytes:a.downloadBytes+s.downloadBytes,diskBytes:a.diskBytes+s.diskBytes}),{downloadBytes:0,diskBytes:0});
+        const selectedPlaces=[...new Map([...model.leafIds(id),id].filter(model.chosen).map(k=>[model.mapId(k),k])).values()];
+        const total=selectedPlaces.map(model.sizes).reduce((a,s)=>({downloadBytes:a.downloadBytes+s.downloadBytes,diskBytes:a.diskBytes+s.diskBytes}),{downloadBytes:0,diskBytes:0});
         const tip=p.name+' · '+(state==='unavailable'?t('unavailable'):group?t('count',{n:selectionCount(id)})+' · '+t('sizes',{download:size(total.downloadBytes),disk:size(total.diskBytes)}):sizes(id));
         return `<path d="${esc(path(shape.rings))}" class="rp-shape ${esc(state)}${highlight===id?' rp-highlight':''}" data-shape="${esc(id)}" data-focus="shape:${esc(id)}" data-tip="${esc(tip)}"${paint?` fill="url(#${uid}-${paint})"`:''} fill-rule="evenodd" role="button" tabindex="${can?'0':'-1'}" aria-disabled="${!can}" aria-label="${esc(tip)}"${!drill?` aria-pressed="${model.chosen(id)}"`:''}><title>${esc(tip)}</title></path>`;
       }).join('')}</svg>`;
     }
     function drawFooter() {
-      const s=model.state(), free=opts.freeBytes, percent=free>0?Math.min(100,s.needBytes/free*100):s.needBytes?100:0;
+      const s=model.state(), free=opts.freeBytes, percent=free>0?Math.min(100,s.needBytes/free*100):free==null?0:s.needBytes?100:0;
       const chosen=new Map();
       for (const [id,p] of Object.entries(model.places)) if (model.chosen(id)||model.isRemoved(id)) chosen.set(model.mapId(id),{id,p});
       const chips=[...chosen.values()].map(({id,p})=>btn(p.name+(model.isRemoved(id)?' · '+t('remove'):'')+' ×',`class="rp-chip${model.isRemoved(id)?' remove':''}" data-chip="${esc(id)}" aria-label="${esc(t(model.isRemoved(id)?'keep':'clear',{name:p.name}))}"`)).join('');
-      q('.rp-footer').innerHTML=`<section class="rp-selection" aria-label="${esc(t('selectedPlaces'))}"><b>${esc(t('selectedCount',{n:[...chosen.values()].filter(({id})=>model.chosen(id)).length}))}</b><div class="rp-chips">${chips||`<span>${esc(t('noSelection'))}</span>`}</div></section><div class="rp-space"><div class="rp-nums">${[['download',s.downloadBytes],[opts.mode==='manage'?'diskChange':'disk',s.diskBytes],['needed',s.needBytes],['free',free]].map(([key,value])=>`<span><small>${esc(t(key))}</small><b>${esc(value==null?'—':size(value))}</b></span>`).join('')}</div><div class="rp-meter${s.fits?'':' bad'}" role="meter" aria-label="${esc(t('needed'))}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(percent)}" aria-valuetext="${esc(t('space',{needed:size(s.needBytes),free:free==null?'—':size(free)}))}"><i style="width:${percent}%"></i></div><p class="${s.fits?'rp-fit':'rp-no-fit'}">${esc(t(free==null?'unknownSpace':s.fits?'fit':'noFit'))}</p></div>`;
+      q('.rp-footer').innerHTML=`<section class="rp-selection" aria-label="${esc(t('selectedPlaces'))}"><b>${esc(t('selectedCount',{n:[...chosen.values()].filter(({id})=>model.chosen(id)).length}))}</b><div class="rp-chips">${chips||`<span>${esc(t('noSelection'))}</span>`}</div></section><div class="rp-space"><div class="rp-nums">${[['download',s.downloadBytes],[opts.mode==='manage'?'diskChange':'disk',s.diskBytes],['needed',s.needBytes],['free',free]].map(([key,value])=>`<span><small>${esc(t(key))}</small><b>${esc(value==null?'—':size(value))}</b></span>`).join('')}</div><div class="rp-meter${s.fits===false?' bad':''}" role="meter" aria-label="${esc(t('needed'))}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(percent)}" aria-valuetext="${esc(t('space',{needed:size(s.needBytes),free:free==null?'—':size(free)}))}"><i style="width:${percent}%"></i></div><p class="${s.fits===false?'rp-no-fit':s.fits===true?'rp-fit':'rp-unknown'}">${esc(t(free==null?'unknownSpace':s.fits?'fit':'noFit'))}</p></div>`;
       el.dataset.fits=String(s.fits);
+    }
+    function drawRoute() {
+      const disabled = opts.routeEnabled === false;
+      q('.rp-route').hidden = disabled || !opts.geocode;
+      q('.rp-route-disabled').hidden = !disabled;
+      const explanation = q('.rp-route-disabled-text');
+      explanation.hidden = !disabled; explanation.textContent = opts.routeDisabledText ?? t('routeDisabled');
+      if (disabled) {
+        q('.rp-route').open = false; routeVersion++; routePoints = [null,null];
+        q('[data-action="route"]').disabled = true;
+      }
     }
     function draw() {
       if (destroyed) return;
@@ -137,7 +149,7 @@
       const crumbs = [['world', t('world')], ...(continent ? [[continent, continents[continent].name]] : []), ...(country ? [[level==='extra'?'extra:'+country:country, level==='extra'?country||t('other'):data.countries[country].name]] : [])];
       q('.rp-crumbs').innerHTML = crumbs.map(([id, name], i) => btn(name, `data-nav="${esc(id)}"${i === crumbs.length - 1 ? ' aria-current="page" disabled' : ''}`)).join('<span aria-hidden="true">›</span>');
       q('.rp-all').innerHTML=level==='country'?btn(t('selectAll',{name:viewName()}),'data-action="selectall"'):'';
-      drawMap(); drawList(); drawFooter();
+      drawMap(); drawList(); drawFooter(); drawRoute();
       q('.rp-legend').innerHTML = ['available', 'selected', 'partial', ...(opts.mode === 'manage' ? ['installed', 'remove'] : []), 'unavailable'].map(k => `<span><i class="${k}"></i>${esc(t(k))}</span>`).join('');
       q('.rp-message').textContent = message;
       q('.rp-tooltip').hidden = true;
@@ -160,7 +172,7 @@
       }
     }
     async function findRoute() {
-      if (!opts.geocode) return;
+      if (!opts.geocode || opts.routeEnabled === false) return;
       const version = ++routeVersion, button = q('[data-action="geocode"]');
       button.disabled = true; q('.rp-message').textContent = t('finding');
       routePoints = [null, null]; q('[data-action="route"]').disabled = true;
@@ -197,7 +209,7 @@
         message = ids.length ? t('neighborsAdded', {names: ids.map(id => model.places[id].name).join(', ')}) : t('noNeighbors'); changed();
       }
       if (n.dataset.action === 'geocode') findRoute();
-      if (n.dataset.action === 'route' && routePoints.every(Boolean)) {
+      if (n.dataset.action === 'route' && opts.routeEnabled !== false && routePoints.every(Boolean)) {
         try {
           const ids = C.route(data, ...routePoints), added = ids.filter(model.available), skipped = ids.filter(id => !model.available(id));
           added.forEach(id => model.setPlace(id, true));
@@ -218,9 +230,14 @@
     el.addEventListener('change', onChange); el.addEventListener('input', onInput); el.addEventListener('click', onClick);
     el.addEventListener('keydown', onKey); el.addEventListener('pointerover', showTip); el.addEventListener('pointerout', hideTip);
     el.addEventListener('focusin', showTip); el.addEventListener('focusout', hideTip);
-    if (!opts.geocode) q('.rp-route').hidden = true;
     draw(); opts.onChange?.(model.state());
-    return {state: () => model.state(), set: next => { model.set(next); changed() }, destroy() {
+    return {state: () => model.state(), set: next => {
+      model.set(next);
+      if (['selected','installed','locked'].some(key=>key in next)) changed();
+      // Setup recalculates its own summary from onChange and calls set again.
+      // Space-only updates must stay silent to avoid recursion and preserve focus.
+      else { drawFooter(); if ('routeEnabled' in next) drawRoute() }
+    }, destroy() {
       destroyed = true; routeVersion++;
       for (const [name, fn] of [['change', onChange], ['input', onInput], ['click', onClick], ['keydown', onKey], ['pointerover', showTip], ['pointerout', hideTip], ['focusin', showTip], ['focusout', hideTip]]) el.removeEventListener(name, fn);
       el.replaceChildren(); el.classList.remove('region-picker'); delete el.dataset.fits;

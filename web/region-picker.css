@@ -1,5 +1,5 @@
 /* App tokens supply the colours in both themes. No page-wide layout rules. */
-.region-picker{--rp-map-height:480px;color:var(--ink);font:14px/1.4 var(--font);position:relative;isolation:isolate}
+.region-picker{--rp-installed:color-mix(in srgb,#4488c0 75%,var(--ink) 25%);--rp-map-height:480px;color:var(--ink);font:14px/1.4 var(--font);position:relative;isolation:isolate}
 .region-picker *{box-sizing:border-box}
 .region-picker [hidden]{display:none!important}
 .region-picker button,.region-picker input,.region-picker select{font:inherit;color:inherit}
@@ -27,7 +27,7 @@
 .rp-map .rp-shape{stroke:var(--bg);stroke-width:1;stroke-linejoin:round;cursor:pointer;vector-effect:non-scaling-stroke}
 .rp-map .rp-shape.available{fill:color-mix(in srgb,var(--accent) 16%,var(--paper))}
 .rp-map .rp-shape.selected{fill:var(--accent)}
-.rp-map .rp-shape.installed{fill:color-mix(in srgb,var(--accent) 65%,var(--paper));stroke:var(--ink);stroke-width:2}
+.rp-map .rp-shape.installed{fill:var(--rp-installed);stroke:var(--ink3);stroke-width:2}
 .rp-map .rp-shape.unavailable{cursor:default;stroke:color-mix(in srgb,var(--ink3) 35%,var(--paper))}
 .rp-map .rp-shape[aria-disabled=false].unavailable{cursor:pointer}
 .rp-map .rp-shape.remove{stroke:var(--stop);stroke-width:1.5}
@@ -45,7 +45,7 @@
 .rp-legend span{display:inline-flex;align-items:center;gap:5px}
 .rp-legend i{display:inline-block;width:14px;height:12px;border:1px solid var(--line);border-radius:3px;background:color-mix(in srgb,var(--accent) 16%,var(--paper))}
 .rp-legend .selected{background:var(--accent);border-color:var(--accent)}
-.rp-legend .installed{background:color-mix(in srgb,var(--accent) 65%,var(--paper));border:2px solid var(--ink)}
+.rp-legend .installed{background:var(--rp-installed);border-color:var(--ink3)}
 .rp-legend .partial{background:repeating-linear-gradient(-45deg,var(--accent-soft) 0 3px,var(--accent) 3px 5px)}
 .rp-legend .unavailable{background:repeating-linear-gradient(-45deg,var(--sunk) 0 3px,var(--ink3) 3px 4px)}
 .rp-legend .remove{background:repeating-linear-gradient(-45deg,var(--stop-bg) 0 3px,var(--stop) 3px 5px);border-color:var(--stop)}
@@ -66,7 +66,7 @@
 .rp-name-label{display:block;font-weight:500;font-size:14px;cursor:pointer;overflow-wrap:anywhere}
 .rp-row small{display:block;font-size:11.5px;color:var(--ink2);margin-top:2px}
 .rp-row.selected,.rp-row.partial{border-color:color-mix(in srgb,var(--accent) 45%,var(--line));background:var(--accent-soft)}
-.rp-row.installed{border-inline-start:4px solid var(--accent);background:color-mix(in srgb,var(--accent) 18%,var(--paper))}
+.rp-row.installed{border-inline-start:4px solid var(--rp-installed);background:color-mix(in srgb,var(--rp-installed) 15%,var(--paper))}
 .rp-row.remove{border-color:var(--stop);background:var(--stop-bg)}
 .rp-row.unavailable{background:var(--sunk);color:var(--ink3);padding-top:5px;padding-bottom:5px;min-height:34px}
 .rp-row.rp-highlight{outline:2px solid var(--focus);outline-offset:-1px}
@@ -74,6 +74,7 @@
 .rp-badge{font-size:10px;color:var(--ink2);border:1px solid var(--line);border-radius:999px;padding:3px 6px;flex:none}
 .rp-row.remove .rp-badge{color:var(--stop);border-color:var(--stop)}
 .rp-route{position:relative}
+.rp-route-disabled-text{font-size:12px;color:var(--ink2);max-width:240px}
 .rp-route summary{display:block;list-style:none;font-weight:600;background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
 .rp-route summary::-webkit-details-marker{display:none}
 .rp-route-box{position:absolute;z-index:6;inset:calc(100% + 8px) auto auto 0;width:320px;max-width:80vw;background:var(--paper);border:1px solid var(--line);border-radius:var(--r);padding:15px;box-shadow:0 5px 24px color-mix(in srgb,var(--ink) 18%,transparent)}
@@ -99,7 +100,7 @@
 .rp-meter i{display:block;height:100%;border-radius:inherit;background:var(--accent)}
 .rp-meter.bad i{background:var(--stop)}
 .rp-footer p{font-size:12px;margin:6px 0 0}
-.rp-fit{color:var(--ink2)}
+.rp-fit,.rp-unknown{color:var(--ink2)}
 .rp-no-fit{color:var(--stop);font-weight:600}
 @media(max-width:900px){.rp-search{max-width:none}.rp-footer{grid-template-columns:1fr}.rp-route-box{inset-inline-start:auto;inset-inline-end:0}}
 @media(max-width:760px){.region-picker{--rp-map-height:360px}.rp-work{grid-template-columns:1fr}.rp-list{height:360px}.rp-toolbar{align-items:flex-start}.rp-search{flex-basis:100%}.rp-nums{grid-template-columns:repeat(2,minmax(0,1fr))}.rp-route-box{position:fixed;inset:20% 5% auto;width:90%;max-width:none}.rp-footer{gap:12px}}
