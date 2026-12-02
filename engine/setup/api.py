@@ -1469,7 +1469,13 @@ class Setup:
         if self.mode != 'manage' or not self.current:
             return {'error': 'Open a library before removing a map.', 'code': 'nothing'}
         with self.lock:
-            if _pending_file(self.settings_dir).exists():
+            pending = _pending_file(self.settings_dir)
+            try:
+                staged = json.loads(pending.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                staged = None
+            # An applied switch only waits for opened() to confirm it.
+            if pending.exists() and (not isinstance(staged, dict) or not staged.get('switched')):
                 return {'error': 'Restart Lastbook to finish activating the previous download first.', 'code': 'pending'}
             if self.job and self.job['state'] in ACTIVE + ('paused',):
                 return {'error': 'A download is under way. Pause or cancel it first.', 'code': 'busy'}
@@ -1483,7 +1489,13 @@ class Setup:
         if self.mode != 'manage' or not self.current:
             return {'error': 'Open a library before removing address search.', 'code': 'nothing'}
         with self.lock:
-            if _pending_file(self.settings_dir).exists():
+            pending = _pending_file(self.settings_dir)
+            try:
+                staged = json.loads(pending.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                staged = None
+            # An applied switch only waits for opened() to confirm it.
+            if pending.exists() and (not isinstance(staged, dict) or not staged.get('switched')):
                 return {'error': 'Restart Lastbook to finish activating the previous download first.', 'code': 'pending'}
             if self.job and self.job['state'] in ACTIVE + ('paused',):
                 return {'error': 'A download is under way. Pause or cancel it first.', 'code': 'busy'}

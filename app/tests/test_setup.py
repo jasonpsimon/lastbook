@@ -18,6 +18,7 @@ ROOT = HERE.parents[1]
 sys.path[:0] = [str(HERE.parent), str(ROOT)]
 from engine.setup import api, download, hardware, install, manifest  # noqa: E402
 from app.tests import multipart_fixture, shorttemp  # noqa: E402
+from app.tests.setup_picker_contract import SetupPickerContract  # noqa: E402,F401
 
 ALLOWED = {'127.0.0.1'}     # an address, not 'localhost': Windows tries ::1 first, which the test server does not listen on
 MiB = 1024 * 1024
@@ -4603,6 +4604,63 @@ class Maps(Base):
         lib, note = api.startup(self.settings)
         self.assertIsNone(note.get('error'))
         self.assertEqual((install.map_unit(lib, 'CA') / 'derived/geo/map.sqlite').read_bytes(), files['derived/geo/map.sqlite'])
+
+
+class PendingRemovals(Base):
+    map_manifest = Maps.map_manifest
+
+    def test_remove_map_after_an_applied_switch(self):
+        mf, _ = Maps.map_manifest(self)
+        first = self.setup(manifest=mf)
+        first.start('small', map_id='CA')
+        self.assertEqual(self.wait(first)['state'], 'done')
+        library, note = api.startup(self.settings)
+        self.assertIsNone(note.get('error'))
+        pending = api._pending_file(self.settings)
+        saved = pending.read_bytes()
+        self.assertTrue(json.loads(saved)['switched'])
+        setup = self.setup('manage', current=library, manifest=mf)
+        self.assertTrue(setup.remove_map('CA').get('ok'))
+        self.assertNotIn('CA', install.map_dirs(library))
+        self.assertEqual(pending.read_bytes(), saved)
+
+    def test_remove_map_refuses_an_unapplied_switch(self):
+        mf, _ = Maps.map_manifest(self)
+        library = self.parent / 'LastbookData'
+        (library / 'library-data').mkdir(parents=True)
+        (library / 'library-data/catalog.json').write_text('{}', encoding='utf-8')
+        (library / 'pack.json').write_text('{"name":"small","map":"base"}', encoding='utf-8')
+        setup = self.setup('manage', current=library, manifest=mf)
+        setup.start(map_id='CA')
+        self.assertEqual(self.wait(setup)['state'], 'done')
+        saved = api._pending_file(self.settings).read_bytes()
+        self.assertEqual(setup.remove_map('CA')['code'], 'pending')
+        self.assertEqual(api._pending_file(self.settings).read_bytes(), saved)
+        self.assertTrue((self.parent / 'LastbookData.setup/unpack-map').exists())
+
+    def test_address_removal_only_refuses_an_unapplied_switch(self):
+        mf, _ = AddressIndexes.address_manifest(self)
+        library = self.parent / 'LastbookData'
+        (library / 'library-data').mkdir(parents=True)
+        (library / 'library-data/catalog.json').write_text('{}', encoding='utf-8')
+        (library / 'pack.json').write_text('{"name":"all","map":"us"}', encoding='utf-8')
+        setup = self.setup('manage', current=library, manifest=mf)
+        setup.start(address_id='CA')
+        self.assertEqual(self.wait(setup)['state'], 'done')
+        self.assertTrue(setup.finish_map()['ok'])
+        index = library / 'derived/geo/addresses/CA.sqlite'
+        pending = api._pending_file(self.settings)
+        pending.parent.mkdir(parents=True, exist_ok=True)
+        for record in ('not json', json.dumps({'kind': 'map'}), json.dumps({'kind': 'map', 'switched': False})):
+            with self.subTest(record=record):
+                pending.write_text(record, encoding='utf-8')
+                self.assertEqual(setup.remove_address_index('CA')['code'], 'pending')
+                self.assertTrue(index.is_file())
+                self.assertEqual(pending.read_text(encoding='utf-8'), record)
+        pending.write_text(json.dumps({'kind': 'map', 'switched': True}), encoding='utf-8')
+        self.assertTrue(setup.remove_address_index('CA').get('ok'))
+        self.assertFalse(index.exists())
+        self.assertEqual(setup.current_info()['installed_address_indexes'], [])
 
 
 class AddressIndexes(Maps):

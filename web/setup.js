@@ -222,7 +222,7 @@
   }
   async function applyMapChanges(confirmed = false) {
     if (applyingMaps || mapQueue?.current || !pickerState || (!pickerState.add.length && !pickerState.remove.length)) return;
-    if (pickerState.add.length && !pickerState.fits) return;
+    if (pickerState.add.length && pickerState.fits === false) return;
     const remove = [...pickerState.remove], add = [...pickerState.add];
     if (remove.length && !confirmed) {
       main.insertAdjacentHTML('beforeend', `<dialog class="s-map-delete-dialog" id="confirmMapChanges" aria-labelledby="deleteMapTitle">
@@ -245,7 +245,7 @@
         S = await call('state'); // Read the registry back before starting another change.
       }
       refreshMapSidebar();
-      regionPicker?.set({installed: (cur()?.installed_maps || []).map(m => m.id), selected: add});
+      regionPicker?.set({...pickerSettings(), installed: (cur()?.installed_maps || []).map(m => m.id), selected: add});
       mapCart = add;
       if (add.length) startMapQueue();
       else { await mapSection(); $('#mapHint').textContent = 'The selected maps were removed.'; live.textContent = 'Maps removed.' }
@@ -316,7 +316,7 @@
       box.innerHTML = '<div class="s-map-cart-action"><button class="btn" id="mapDownloadAll">Apply changes</button></div>';
       box.dataset.cartKey = '';
       const apply = $('#mapDownloadAll');
-      apply.disabled = applyingMaps || !(mapCart.length || pickerState?.remove.length) || (mapCart.length > 0 && !pickerState?.fits);
+      apply.disabled = applyingMaps || !(mapCart.length || pickerState?.remove.length) || (mapCart.length > 0 && pickerState?.fits === false);
       apply.onclick = () => applyMapChanges();
       return;
     }
@@ -755,7 +755,7 @@
       ${c ? '' : '<p class="s-hint" id="zipHint">A library zip is installed as it is, on its own. The local AI, a map and address search can be added after, from Library and local AI.</p>'}
       <p class="s-note" id="haveNote" hidden></p>${c ? `</div>${mapSidebar(c)}</div>` : ''}`;
     main.querySelectorAll('input[name=pack]').forEach(r => r.onchange = () => { setPack(r.value); shortfall = null; mapSection(); summary() });
-    const box = $('#aiBox'); if (box && !box.disabled) box.onchange = () => { choice.ai = box.checked; shortfall = null; mapSection(); summary() };
+    const box = $('#aiBox'); if (box && !box.disabled) box.onchange = () => { choice.ai = box.checked; shortfall = null; updatePicker(); summary() };
     main.querySelectorAll('[data-use]').forEach(b => b.onclick = () => useFile((S.found || [])[+b.dataset.use].path, b));
     if (c) wireMapSidebar(c);
     if ($('#toManage')) $('#toManage').onclick = () => go('manage');
@@ -774,7 +774,7 @@
     const response = await fetch('/api/places?q=' + encodeURIComponent(query));
     if (!response.ok) throw new Error('Offline place search is unavailable.');
     const results = await response.json();
-    return results.map(p => ({ name: p.name || p.label, lat: Number(p.lat), lon: Number(p.lon) }));
+    return results.map(p => ({ name: p.detail ? `${p.name || p.label} — ${p.detail}` : p.name || p.label, lat: Number(p.lat), lon: Number(p.lon) }));
   }
   function pickerMaps() {
     const all = maps();
@@ -785,6 +785,13 @@
       return { ...m, download_bytes: (geometry ? packDl(m) : 0) + (a ? packDl(a) : 0),
         installed_bytes: mapOnly && installedMap(m.id) ? installedMap(m.id).bytes || 0 : (geometry ? Number(m.installed_bytes) || 0 : 0) + (a ? a.installed_bytes || 0 : 0) };
     });
+  }
+  function pickerSettings() {
+    return { freeBytes: diskFor(folder)?.free_bytes ?? null, baseNeedBytes: mapOnly ? 0 : plan().base,
+      marginBytes: 2e9, routeEnabled: !!cur() };
+  }
+  function updatePicker() {
+    regionPicker?.set(pickerSettings());
   }
   async function mapSection() {
     const box = $('#mapBox');
@@ -809,12 +816,13 @@
         regionData = await regionLoad;
       }
       if (version !== pickerVersion || !box.isConnected) return;
-      const base = mapOnly ? 0 : plan().base;
       regionPicker = RegionPicker.mount($('#regionPicker'), {
         regions: regionData, maps: pickerMaps(), mode: mapOnly ? 'manage' : 'setup',
         installed: mapOnly ? (cur()?.installed_maps || []).map(m => m.id) : [],
-        selected: mapOnly ? mapCart : pickedMaps(), freeBytes: diskFor(folder)?.free_bytes,
-        baseNeedBytes: base, marginBytes: 2e9, geocode: offlinePlaces,
+        selected: mapOnly ? mapCart : pickedMaps(),
+        locked: mapOnly ? [...new Set([...(cur()?.installed_maps || []), ...maps()].filter(m => m.included === true).map(m => m.id))] : [],
+        ...pickerSettings(), geocode: offlinePlaces,
+        routeDisabledText: 'Available after a library is installed',
         formatBytes: bytes => (bytes < 0 ? '−' : '') + (bytes === 0 ? '0 B' : size(Math.abs(bytes))),
         // The app's translated preview does not yet include picker messages. Use the component's English defaults.
         onChange: state => {
@@ -851,7 +859,7 @@
       : `<p class="s-nothing">${c ? 'This is what you have now.' : 'Pick a library.'}</p>${c ? '' : folderRow()}`;
     const b = $('#start');
     if (!b) return;
-    b.disabled = !need || !!short || mapMissing() || !regionPicker;
+    b.disabled = !need || !!short || mapMissing() || (!regionPicker && !skippedMap());
     const newPack = c && packNeedsInstall(packById(choice.pack)), newAi = c && choice.ai && !c.model, newMap = c && mapAdds(), newAddresses = c && (!mapOnly || newMap) && addressAdds();
     const parts = [newPack && packById(choice.pack).title, newAi && 'the local AI', newMap && `the ${newMap.title} map`, newAddresses && !newMap && 'offline address search'].filter(Boolean);
     b.textContent = mapMissing() ? 'Choose a map area to continue' : mapOnly && mapAdds() ? installedMap(selectedRegion()) ? 'Update map' : 'Download this map' : mapOnly && !need ? 'Already downloaded' : !c ? 'Download and install' : parts.length ? 'Get ' + parts.join(parts.length > 2 ? ', ' : ' and ').replace(/, ([^,]*)$/, ' and $1') : 'Nothing to add';
@@ -870,7 +878,7 @@
         shortfall = null;
         const pc = main.querySelector('.s-pc'); if (pc) pc.outerHTML = computer();
       }
-      mapSection(); summary();
+      updatePicker(); summary();
     } catch { b.disabled = false; b.textContent = 'Can’t change here' }
   }
   async function haveLibrary(files, btn, only) {
@@ -907,7 +915,7 @@
     }
   }
   async function start() {
-    if (mapMissing() || !regionPicker || !plan().need) { $('#regionPicker input[type=search]')?.focus(); return }
+    if (mapMissing() || (!regionPicker && !skippedMap()) || !plan().need) { $('#regionPicker input[type=search]')?.focus(); return }
     const b = $('#start'); b.disabled = true;
     const ids = pickedMaps().filter(mapChoiceNeedsDownload), first = ids[0];
     const r = await call('start', { pack: packNeedsInstall(packById(choice.pack)) ? choice.pack : null,
