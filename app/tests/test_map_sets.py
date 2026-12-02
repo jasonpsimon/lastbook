@@ -249,6 +249,64 @@ class MapSetsTest(unittest.TestCase):
             self.assertEqual({r[4] for r in rows}, {'US base', 'Thailand base', 'shared base'})
             self.assertEqual(len(rows), 3)
 
+    @unittest.skipUnless(Path('/proc/self/fd').is_dir(), 'Linux FD lifetime check')
+    def test_exited_reader_connections_close_before_rename_without_gc(self):
+        from engine import map_sets
+        from contextlib import closing
+        from unittest import mock
+        import gc
+        import os
+        import weakref
+        path = self.lib / 'derived/geo/maps/alpha/derived/geo/national.sqlite'
+        with closing(sqlite3.connect(path)) as db:
+            db.execute('CREATE TABLE item(value)')
+            db.execute('INSERT INTO item VALUES (1)')
+            db.commit()
+        def fds():
+            found = []
+            for entry in Path('/proc/self/fd').iterdir():
+                try:
+                    target = os.readlink(entry)
+                except OSError:
+                    continue
+                if str(self.lib) in target and 'national.sqlite' in target:
+                    found.append(target)
+            return found
+        refs = []
+        def query():
+            handle = map_sets.connection(self.lib,path)
+            refs.append(weakref.ref(handle))
+            return handle.execute('SELECT value FROM item').fetchone()
+        enabled = gc.isenabled()
+        gc.disable()
+        try:
+            import threading
+            reader = threading.Thread(target=query, daemon=True)
+            reader.start()
+            reader.join(timeout=5)
+            self.assertFalse(reader.is_alive())
+            replace, rmtree = install.os.replace, install.shutil.rmtree
+            checked = []
+            def move(src,dst):
+                if Path(src) == path:
+                    checked.append('rename')
+                    self.assertEqual(fds(), [], 'exited worker FD survived to rename')
+                return replace(src,dst)
+            def delete(target,*args,**kwargs):
+                checked.append('delete')
+                self.assertEqual(fds(), [], 'exited worker FD survived to deletion')
+                return rmtree(target,*args,**kwargs)
+            with mock.patch.object(install.os,'replace',side_effect=move), \
+                    mock.patch.object(install.shutil,'rmtree',side_effect=delete):
+                install.remove_map(self.lib,'alpha')
+            self.assertEqual(checked, ['rename','delete'])
+            self.assertEqual(fds(), [])
+            self.assertTrue(all(ref() is None for ref in refs), 'cache leaked thread wrappers')
+        finally:
+            map_sets.close_all(self.lib)
+            if enabled:
+                gc.enable()
+
     def test_worker_queries_release_sqlite_handles_before_removal(self):
         from engine import map_sets
         from concurrent.futures import ThreadPoolExecutor
@@ -303,6 +361,77 @@ class MapSetsTest(unittest.TestCase):
                              {'shared', 'US clinic', 'Thailand clinic'})
             self.assertEqual(server.pins(*args, 14, ['hospital'])['sites'], 3)
             self.assertEqual(server.members(*args, ['hospital'], 13, 0)['total'], 3)
+
+    def resource_fixture(self, name, rows):
+        from contextlib import closing
+        path = self.lib / 'derived/geo/maps' / name / 'library-data/geography/resources/atlas.sqlite'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(path)) as db:
+            db.executescript('CREATE TABLE resource(id INTEGER PRIMARY KEY,kind,name,lat,lon,detail,source,source_id); '
+                             'CREATE VIRTUAL TABLE spatial USING rtree(id,minx,maxx,miny,maxy);')
+            db.executemany('INSERT INTO resource VALUES (?,?,?,?,?,?,?,?)', rows)
+            db.executemany('INSERT INTO spatial VALUES (?,?,?,?,?)',
+                           [(r[0],r[4],r[4],r[3],r[3]) for r in rows])
+            db.commit()
+        return path
+
+    def test_resource_duplicates_within_one_database_do_not_consume_slots(self):
+        import server
+        self.resource_fixture('alpha', [(1,'mineral','Mine repeat',39,-95,'{}','survey','same'),
+                                        (2,'mineral','Mine repeat',39,-95,'{}','survey','same'),
+                                        (3,'mineral','Other mine',39,-94.99,'{}','survey','other')])
+        with self.server_library():
+            self.assertEqual([p['name'] for p in server.resource_near(39,-95,'mineral',2)],
+                             ['Mine repeat','Other mine'])
+            self.assertEqual(server.resource_view(-96,38,-94,40,8,['mineral'])['records'], 2)
+            self.assertEqual(server.pins(-96,38,-94,40,8,['mineral'])['sites'], 2)
+            self.assertEqual(server.members(-96,38,-94,40,['mineral'],39,-95)['total'], 2)
+
+    def test_fish_records_across_maps_count_one_named_location(self):
+        import server
+        for name, source_id in [('alpha','first'),('beta','second')]:
+            self.resource_fixture(name, [(1,'fish_stocking','Lake',39,-95,
+                                          '{"FishType":"Trout"}','survey',source_id)])
+        with self.server_library():
+            view = server.resource_view(-96,38,-94,40,8,['fish_stocking'])
+            self.assertEqual(view['records'], 2)
+            self.assertEqual(view['points'][0]['count'], 1)
+            self.assertEqual(view['points'][0]['name'], 'Lake')
+            self.assertEqual(view['points'][0]['detail'], {'FishType':'Trout'})
+            pins = server.pins(-96,38,-94,40,8,['fish_stocking'])
+            self.assertEqual(pins['sites'], 1)
+            self.assertEqual(pins['points'][0]['records'], 2)
+            self.assertEqual(pins['points'][0]['name'], 'Lake')
+            self.assertEqual(pins['points'][0]['detail'], {'FishType':'Trout'})
+
+    def test_outside_resource_copy_cannot_hide_viewport_candidate(self):
+        import server
+        self.resource_fixture('alpha', [(1,'mineral','Mine',39,-94.9999,'{}','survey','same')])
+        self.resource_fixture('beta', [(1,'mineral','Mine',39,-95.0001,'{}','survey','same')])
+        with self.server_library():
+            rows = server._resource_rows(-96,38,-95,40,['mineral'])
+            self.assertEqual([r[4] for r in rows], [-95.0001])
+            self.assertEqual(server.resource_view(-96,38,-95,40,8,['mineral'])['records'], 1)
+
+    def test_resource_sites_preserve_nullable_empty_and_namespaced_ids(self):
+        import server
+        cases = [('null', [(1,None,'survey')], 1),
+                 ('empty', [(1,'','survey'),(2,'','survey')], 2),
+                 ('sources', [(1,'same','survey-A'),(2,'same','survey-B')], 2),
+                 ('local-vs-source', [(1,None,'survey'),(2,1,'survey')], 2)]
+        for label, identities, expected in cases:
+            with self.subTest(identity=label):
+                path = self.resource_fixture('alpha',
+                    [(i,'mineral',str(i),39,-95,'{}',source,key) for i,key,source in identities])
+                try:
+                    with self.server_library():
+                        view = server.resource_view(-96,38,-94,40,8,['mineral'])
+                        self.assertEqual(view['points'][0]['count'], expected)
+                        self.assertEqual(server.pins(-96,38,-94,40,8,['mineral'])['sites'], expected)
+                finally:
+                    from engine import map_sets
+                    map_sets.close_all(self.lib)
+                    path.unlink()
 
     def test_resource_grouping_distinguishes_local_and_source_ids(self):
         import server
@@ -454,6 +583,39 @@ class MapSetsTest(unittest.TestCase):
             self.assertEqual(server.near(39, -94.98, ['hospital'], 1)[0]['km'], 0)
             self.assertEqual(server.resource_near(39, -94.98, 'mineral', 1)[0]['km'], 0)
 
+    def test_nearest_cross_map_names_do_not_spend_result_slots(self):
+        import server
+        from contextlib import closing
+        for name, rows in [('alpha', [(1,'hospital','Clinic',0,0),
+                                      (2,'hospital','Other clinic',.01,0)]),
+                           ('beta', [(1,'hospital','Clinic',.0001,0)])]:
+            path = self.lib / 'derived/geo/maps' / name / 'derived/geo/national.sqlite'
+            with closing(sqlite3.connect(path)) as db:
+                db.execute('CREATE TABLE poi(id INTEGER PRIMARY KEY,cls,name,lon,lat)')
+                db.executemany('INSERT INTO poi VALUES (?,?,?,?,?)', rows)
+                db.commit()
+        with self.server_library():
+            self.assertEqual([p['name'] for p in server.near(0,0,['hospital'],2)],
+                             ['Clinic','Other clinic'])
+
+    def test_nearest_overlap_checks_do_not_query_per_candidate(self):
+        import server
+        from engine import map_sets
+        from contextlib import closing
+        from unittest import mock
+        for name in ('alpha','beta'):
+            path = self.lib / 'derived/geo/maps' / name / 'derived/geo/national.sqlite'
+            with closing(sqlite3.connect(path)) as db:
+                db.execute('CREATE TABLE poi(id INTEGER PRIMARY KEY,cls,name,lon,lat)')
+                db.executemany('INSERT INTO poi VALUES (?,?,?,?,?)',
+                               [(i,'hospital',str(i),i*.001,0) for i in range(1,21)])
+                db.commit()
+        with self.server_library(), mock.patch.object(map_sets._ReadOnly, 'rows', autospec=True,
+                side_effect=map_sets._ReadOnly.rows) as queries:
+            self.assertEqual(len(server.near(0,0,['hospital'],8)), 8)
+            self.assertLessEqual(len(queries.call_args_list), 4,
+                                 'nearest overlap ran a nested SQL query for each candidate')
+
     def test_nearest_named_deduplication_does_not_hide_next_location(self):
         import server
         path = self.lib / 'derived/geo/maps/alpha/derived/geo/national.sqlite'
@@ -525,6 +687,20 @@ class MapSetsTest(unittest.TestCase):
         with self.server_library():
             self.assertEqual(len(server._service_rows(9,39,11,41,['drinking_water'])), 2)
             self.assertEqual(server.pins(9,39,11,41,14,['drinking_water'])['sites'], 2)
+
+    def test_metric_deduplication_wraps_antimeridian(self):
+        import server
+        from contextlib import closing
+        for name,x in [('alpha',179.999999),('beta',-179.999999)]:
+            path = self.lib / 'derived/geo/maps' / name / 'derived/geo/national.sqlite'
+            with closing(sqlite3.connect(path)) as db:
+                db.execute('CREATE TABLE poi(id INTEGER PRIMARY KEY,cls,name,lon,lat)')
+                db.execute('INSERT INTO poi VALUES (1,?,?,?,0)', ('drinking_water','',x))
+                db.commit()
+        self.assertLess(server.haversine(0,179.999999,0,-179.999999)[0]*1000, 1)
+        with self.server_library():
+            self.assertEqual(len(server._service_rows(-180,-1,180,1,['drinking_water'])), 1)
+            self.assertEqual(server.pins(-180,-1,180,1,8,['drinking_water'])['sites'], 1)
 
     def test_cross_map_metric_deduplication_crosses_rounding_boundary(self):
         import server
