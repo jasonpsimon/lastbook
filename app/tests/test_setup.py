@@ -19,6 +19,78 @@ sys.path[:0] = [str(HERE.parent), str(ROOT)]
 from engine.setup import api, download, hardware, install, manifest  # noqa: E402
 from app.tests import multipart_fixture, shorttemp  # noqa: E402
 from app.tests.setup_picker_contract import SetupPickerContract  # noqa: E402,F401
+from app.tests import picker_browser, setup_stub  # noqa: E402
+from urllib.parse import urlparse  # noqa: E402
+
+
+@unittest.skipUnless(os.name == 'posix' and picker_browser.CHROMIUM and shutil.which('bash'), 'needs Chromium and bash')
+class PickerTranslations(unittest.TestCase):
+    def test_setup_selection_counts_use_the_app_translator(self):
+        """Real setup and manage mounts use the shipped engine, not the demo's English words."""
+        class Handler(setup_stub.H):
+            def do_GET(self):
+                if urlparse(self.path).path == '/ui/i18n-app.js':
+                    trace = r"""
+window.pickerTranslations = [];
+const originalApply = window.applyI18n;
+window.applyI18n = function(scope, engine, paramsFor) {
+  originalApply(scope, engine, paramsFor);
+  const nodes = [...scope.querySelectorAll('[data-i18n]')];
+  if (scope.nodeType === 1 && scope.matches('[data-i18n]')) nodes.unshift(scope);
+  for (const node of nodes) {
+    const key = node.getAttribute('data-i18n');
+    if (key.startsWith('regionPicker.')) pickerTranslations.push({
+      key, params: paramsFor?.(node, key), text: node.textContent, lang: node.lang
+    });
+  }
+};
+"""
+                    script = (ROOT / 'web/i18n-app.js').read_text(encoding='utf-8')
+                    return self.send(200, (trace + script).encode('utf-8'), 'text/javascript')
+                return super().do_GET()
+
+            def do_POST(self):
+                self.send(403, {'error': 'Read-only fixture.'})
+
+        previous = setup_stub.STUB
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        browser = None
+        try:
+            browser = picker_browser.Browser()
+            for scenario in ('mac-small', 'manage'):
+                with self.subTest(scenario=scenario):
+                    setup_stub.STUB = setup_stub.Stub(scenario)
+                    setup_stub.STUB.M = copy.deepcopy(setup_stub.STUB.M)
+                    setup_stub.STUB.s['recommend']['pack'] = 'small'
+                    browser.open(f'http://lastbook.invalid:{server.server_port}/ui/setup.html')
+                    if scenario == 'manage':
+                        browser.wait("!!document.querySelector('#mapCh')")
+                        browser.click('#mapCh')
+                    browser.wait("!!document.querySelector('#regionPicker .rp-footer')")
+                    browser.click('#regionPicker [data-nav="north-america"]')
+                    browser.click('#regionPicker [data-nav="US"]')
+                    for count, place in enumerate((None, 'US-AZ', 'US-FL')):
+                        if place:
+                            browser.click(f'#regionPicker [data-place="{place}"]')
+                        expected = f'{count} place' + ('' if count == 1 else 's') + ' selected'
+                        self.assertEqual(browser.js("document.querySelector('.rp-selection > b').textContent"), expected)
+                        translated = browser.js("pickerTranslations.filter(x => x.key === 'regionPicker.selectedCount').at(-1)")
+                        self.assertIsNotNone(translated, 'Selection count bypassed the application translator')
+                        self.assertEqual(translated['params']['count'], count)
+                        self.assertEqual(translated['text'], expected)
+                        self.assertEqual(translated['lang'], 'en')
+                    self.assertEqual(setup_stub.STUB.requests, [])
+        finally:
+            try:
+                if browser is not None:
+                    browser.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+                worker.join()
+                setup_stub.STUB = previous
 
 ALLOWED = {'127.0.0.1'}     # an address, not 'localhost': Windows tries ::1 first, which the test server does not listen on
 MiB = 1024 * 1024

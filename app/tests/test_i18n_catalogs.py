@@ -22,6 +22,26 @@ class Catalogues(unittest.TestCase):
         self.english.write_text('{"hi":"Hello, {name}", "files":{"=0":"None", "other":"{count} files"}}', encoding='utf-8')
         self.spanish.write_text('{"hi":"Hola, {name}"}', encoding='utf-8')
 
+    @unittest.skipUnless(shutil.which('node'), 'needs Node')
+    def test_every_picker_message_has_an_english_catalogue_entry(self):
+        script = r"""
+const fs = require('node:fs'), vm = require('node:vm');
+const source = fs.readFileSync('web/region-picker.js', 'utf8');
+const words = vm.runInNewContext('(' + source.split('const words = ')[1].split(';')[0] + ')');
+const literalKeys = [...source.matchAll(/\bt\(['"](\w+)['"]/g)].map(match => match[1]);
+console.log(JSON.stringify([...new Set([...Object.keys(words), ...literalKeys])]));
+"""
+        node = shutil.which('node')
+        assert node is not None
+        result = subprocess.run([node, '-e', script], cwd=ROOT,
+                                capture_output=True, text=True, encoding='utf-8', check=True)
+        keys = {'regionPicker.' + key for key in json.loads(result.stdout)}
+        english = json.loads((ROOT / 'translations/desktop/en.json').read_text(encoding='utf-8'))
+        self.assertTrue(keys)
+        self.assertEqual(keys - english.keys(), set())
+        self.assertEqual(english['regionPicker.selectedCount'], {
+            'one': '{count} place selected', 'other': '{count} places selected'})
+
     def test_rejects_missing_catalogues(self):
         for file in (self.english, self.spanish):
             with self.subTest(file=file.name):
@@ -283,7 +303,8 @@ class VietnameseWording(unittest.TestCase):
         self.assertIn('bản đồ chi tiết', self.vi['setup.chooseIntro'])
         self.assertIn('không có mạng', self.vi['setup.chooseIntro'])
         self.assertEqual(self.vi['setup.settingsTitle'], 'Thư viện và AI trên máy')
-        everything = ' '.join(self.vi.values())
+        everything = ' '.join(text for value in self.vi.values()
+                              for text in (value.values() if isinstance(value, dict) else [value]))
         self.assertNotIn('...', everything)
         self.assertTrue(self.vi['language.saving'].endswith('…'))
 

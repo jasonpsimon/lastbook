@@ -2,10 +2,11 @@
 (function (root) {
   'use strict';
   const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+  // English fallback for the standalone demo. App mounts supply their translator.
   const words = {
     world: 'World', search: 'Find a place', noResults: 'No places found.', places: 'Places',
     map: 'Choose places on the map or in the list.', unavailable: 'Not available yet', available: 'Available',
-    otherIslands: 'Other islands', partial: 'Partly selected', count: '{n} selected', inset: 'Inset', clear: 'Remove {name}', keep: 'Keep {name}', noSelection: 'No places selected.', listNote: 'Grey places are not available yet.', selectedPlaces: 'Selected places', selectedOne: '{n} place selected', selectedCount: '{n} places selected', diskChange: 'Disk change', selected: 'Selected', installed: 'Installed', remove: 'Will remove', whole: 'Whole country',
+    otherIslands: 'Other islands', partial: 'Partly selected', count: '{n} selected', inset: 'Inset', clear: 'Remove {name}', keep: 'Keep {name}', noSelection: 'No places selected.', listNote: 'Grey places are not available yet.', selectedPlaces: 'Selected places', selectedCount: {one: '{count} place selected', other: '{count} places selected'}, diskChange: 'Disk change', selected: 'Selected', installed: 'Installed', remove: 'Will remove', whole: 'Whole country',
     selectAll: 'Select all of {name}', neighbors: 'Add neighbouring places', route: 'Along a route',
     routeDisabled: 'Available after a library is installed', routeHint: 'Adds places crossed by a direct line, not a road route.', from: 'From', to: 'To',
     findPlaces: 'Find places', choosePlace: 'Choose a place', addRoute: 'Add places along this route',
@@ -25,7 +26,9 @@
     const uid = 'rp-' + (++serial), q = s => el.querySelector(s);
     const t = (key, vars = {}) => {
       const translated = opts.t?.(key, vars);
-      const text = translated == null || translated === key ? words[key] || key : translated;
+      if (translated != null && translated !== key) return String(translated);
+      const fallback = words[key] || key;
+      const text = typeof fallback === 'object' ? fallback[vars.count === 1 ? 'one' : 'other'] : fallback;
       return String(text).replace(/\{(\w+)\}/g, (_, k) => vars[k] ?? '');
     };
     const size = b => { if (opts.formatBytes) return opts.formatBytes(b); const n = Math.abs(b); return (b < 0 ? '−' : '') + (n >= 1e9 ? (n / 1e9).toFixed(1) + ' GB' : n >= 1e6 ? (n / 1e6).toFixed(1) + ' MB' : n >= 1e3 ? (n / 1e3).toFixed(1) + ' KB' : Math.round(n) + ' B') };
@@ -130,7 +133,7 @@
       for (const [id,p] of Object.entries(model.places)) if (model.chosen(id)||model.isRemoved(id)) chosen.set(model.mapId(id),{id,p});
       const chips=[...chosen.values()].map(({id,p})=>btn(p.name+(model.isRemoved(id)?' · '+t('remove'):'')+' ×',`class="rp-chip${model.isRemoved(id)?' remove':''}" data-chip="${esc(id)}" aria-label="${esc(t(model.isRemoved(id)?'keep':'clear',{name:p.name}))}"`)).join('');
       const selectedCount = [...chosen.values()].filter(({id})=>model.chosen(id)).length;
-      q('.rp-footer').innerHTML=`<section class="rp-selection" aria-label="${esc(t('selectedPlaces'))}"><b>${esc(t(selectedCount===1?'selectedOne':'selectedCount',{n:selectedCount}))}</b><div class="rp-chips">${chips||`<span>${esc(t('noSelection'))}</span>`}</div></section><div class="rp-space"><div class="rp-nums">${[['download',s.downloadBytes],[opts.mode==='manage'?'diskChange':'disk',s.diskBytes],['needed',s.needBytes],['free',free]].map(([key,value])=>`<span><small>${esc(t(key))}</small><b>${esc(value==null?'—':size(value))}</b></span>`).join('')}</div><div class="rp-meter${s.fits===false?' bad':''}" role="meter" aria-label="${esc(t('needed'))}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(percent)}" aria-valuetext="${esc(t('space',{needed:size(s.needBytes),free:free==null?'—':size(free)}))}"><i style="width:${percent}%"></i></div><p class="${s.fits===false?'rp-no-fit':s.fits===true?'rp-fit':'rp-unknown'}">${esc(t(free==null?'unknownSpace':s.fits?'fit':'noFit'))}</p></div>`;
+      q('.rp-footer').innerHTML=`<section class="rp-selection" aria-label="${esc(t('selectedPlaces'))}"><b>${esc(t('selectedCount',{count:selectedCount}))}</b><div class="rp-chips">${chips||`<span>${esc(t('noSelection'))}</span>`}</div></section><div class="rp-space"><div class="rp-nums">${[['download',s.downloadBytes],[opts.mode==='manage'?'diskChange':'disk',s.diskBytes],['needed',s.needBytes],['free',free]].map(([key,value])=>`<span><small>${esc(t(key))}</small><b>${esc(value==null?'—':size(value))}</b></span>`).join('')}</div><div class="rp-meter${s.fits===false?' bad':''}" role="meter" aria-label="${esc(t('needed'))}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(percent)}" aria-valuetext="${esc(t('space',{needed:size(s.needBytes),free:free==null?'—':size(free)}))}"><i style="width:${percent}%"></i></div><p class="${s.fits===false?'rp-no-fit':s.fits===true?'rp-fit':'rp-unknown'}">${esc(t(free==null?'unknownSpace':s.fits?'fit':'noFit'))}</p></div>`;
       el.dataset.fits=String(s.fits);
     }
     function drawRoute() {

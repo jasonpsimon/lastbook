@@ -5,6 +5,21 @@ const require = createRequire(import.meta.url);
 const corePath = new URL('../../web/region-picker-core.js', import.meta.url);
 assert.ok(fs.existsSync(corePath), 'The pure region picker core exists');
 const C = require(corePath.pathname);
+const createI18n = require(new URL('../../web/i18n-core.js', import.meta.url).pathname);
+const catalogs = Object.fromEntries(['en', 'zh-Hans', 'vi'].map(locale => [locale,
+  JSON.parse(fs.readFileSync(new URL('../../translations/desktop/' + locale + '.json', import.meta.url), 'utf8'))]));
+const translator = createI18n({catalogs});
+for (const locale of ['en', 'zh-Hans']) {
+  translator.usePreferredLocales(locale);
+  for (const count of [0, 1, 2]) {
+    assert.deepEqual(translator.resolve('regionPicker.selectedCount', {count}), {
+      text: count + (count === 1 ? ' place selected' : ' places selected'), locale: 'en'
+    }, locale + ' resolves the picker count through the English catalogue');
+  }
+}
+translator.usePreferredLocales('vi');
+for (const count of [0, 1, 2]) assert.equal(translator.t('regionPicker.selectedCount', {count}), 'Đã chọn ' + count + ' địa điểm');
+console.log('Picker catalogue counts and untranslated sample fallback passed.');
 assert.deepEqual(C.decodeShape([[-10000, 3700, 500, 0, 0, 300, -500, 0, 0, -300]]),
   [[[-100, 37], [-95, 37], [-95, 40], [-100, 40], [-100, 37]]]);
 assert(C.pointInPolygon([-98, 38], C.decodeShape([[-10000, 3700, 500, 0, 0, 300, -500, 0]])));
