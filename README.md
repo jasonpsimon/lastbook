@@ -1,0 +1,1 @@
+Pictures for Immortal-Protocols/lastbook#601 (map picker feature request). Screenshots from the running app on branches poc/map-picker-on-main and poc/map-picker-on-516; 1-world.png and 4-brazil-select-all.png are mockups.
