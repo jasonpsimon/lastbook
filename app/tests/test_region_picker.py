@@ -33,7 +33,7 @@ try {{
   const host = document.getElementById('picker');
   const countKeys = [];
   const picker = RegionPicker.mount(host, {{regions: {regions}, mode: 'manage',
-    t(key) {{ if (key.startsWith('selected')) countKeys.push(key); return key }},
+    t(key, params) {{ if (key.startsWith('selected')) countKeys.push([key, params.count]); return key }},
     maps: [{{id:'KS',download_bytes:1e9,installed_bytes:3e9}},
            {{id:'MO',download_bytes:1e9,installed_bytes:2.3e9}},
            {{id:'NE',download_bytes:1e9,installed_bytes:2e9}}],
@@ -52,7 +52,7 @@ try {{
   if (count() !== '2 places selected') throw Error(count());
   host.querySelector('[data-place="US-MO"]').click();
   if (count() !== '1 place selected') throw Error(count());
-  if (!countKeys.includes('selectedOne')) throw Error('Singular count bypassed translation');
+  if (!countKeys.some(([key, count]) => key === 'selectedCount' && count === 1)) throw Error('Singular count bypassed translation');
   host.querySelector('[data-place="US-KS"]').click();
   if (count() !== '0 places selected') throw Error(count());
   picker.set({{installed:[],selected:[]}});

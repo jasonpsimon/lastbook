@@ -770,6 +770,14 @@
     globalThis.LastbookI18n?.apply(main);
   }
   /* Outlines and scripts are bundled app files. No location service or online geocoder. */
+  // The shared app exposes DOM bindings rather than a separate string API.
+  // A detached leaf uses that same engine, saved language and English fallback.
+  function pickerTranslate(key, params) {
+    const label = document.createElement('span');
+    label.dataset.i18n = 'regionPicker.' + key;
+    globalThis.LastbookI18n?.apply(label, () => params);
+    return label.hasAttribute('lang') ? label.textContent : undefined;
+  }
   async function offlinePlaces(query) {
     const response = await fetch('/api/places?q=' + encodeURIComponent(query));
     if (!response.ok) throw new Error('Offline place search is unavailable.');
@@ -822,9 +830,9 @@
         selected: mapOnly ? mapCart : pickedMaps(),
         locked: mapOnly ? [...new Set([...(cur()?.installed_maps || []), ...maps()].filter(m => m.included === true).map(m => m.id))] : [],
         ...pickerSettings(), geocode: offlinePlaces,
-        routeDisabledText: 'Available after a library is installed',
+        routeDisabledText: pickerTranslate('routeDisabled'),
         formatBytes: bytes => (bytes < 0 ? '−' : '') + (bytes === 0 ? '0 B' : size(Math.abs(bytes))),
-        // The app's translated preview does not yet include picker messages. Use the component's English defaults.
+        t: pickerTranslate,
         onChange: state => {
           pickerState = state; shortfall = null;
           if (mapOnly) {
