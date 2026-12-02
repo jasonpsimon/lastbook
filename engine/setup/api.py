@@ -706,7 +706,9 @@ class Setup:
             except (OSError, ValueError):
                 staged = None
             pending_error = {'error': 'Restart Lastbook to finish activating the previous download before starting another.', 'code': 'pending'}
-            awaiting_restart = pending.exists() and (not isinstance(staged, dict) or 'attempts' not in staged)
+            # A switched record waits for opened() to confirm it, not for another restart.
+            awaiting_restart = pending.exists() and (not isinstance(staged, dict)
+                                                     or (not staged.get('switched') and 'attempts' not in staged))
             if awaiting_restart and (repair or not isinstance(staged, dict) or staged.get('kind') == 'map'):
                 return pending_error
             if repair:
