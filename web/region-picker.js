@@ -34,7 +34,7 @@
     const size = b => { if (opts.formatBytes) return opts.formatBytes(b); const n = Math.abs(b); return (b < 0 ? '−' : '') + (n >= 1e9 ? (n / 1e9).toFixed(1) + ' GB' : n >= 1e6 ? (n / 1e6).toFixed(1) + ' MB' : n >= 1e3 ? (n / 1e3).toFixed(1) + ' KB' : Math.round(n) + ' B') };
     const continents = Object.fromEntries(data.continents.map(c => [c.id, c]));
     const mapCache = new Map();
-    let level = 'world', continent = '', country = '', highlight = '', message = '', destroyed = false;
+    let level = 'world', continent = '', country = '', highlight = '', message = [], finding = false, destroyed = false;
     let routeChoices = [[], []], routePoints = [null, null], routeVersion = 0;
     const sizes = id => { const s = model.sizes(id); return t('sizes', {download: size(s.downloadBytes), disk: size(s.diskBytes)}) };
     const status = id => model.isRemoved(id) ? 'remove' : model.isInstalled(id) ? 'installed' : model.chosen(id) ? 'selected' : model.available(id) ? 'available' : 'unavailable';
@@ -155,9 +155,43 @@
       q('.rp-all').innerHTML=level==='country'?btn(t('selectAll',{name:viewName()}),'data-action="selectall"'):'';
       drawMap(); drawList(); drawFooter(); drawRoute();
       q('.rp-legend').innerHTML = ['available', 'selected', 'partial', ...(opts.mode === 'manage' ? ['installed', 'remove'] : []), 'unavailable'].map(k => `<span><i class="${k}"></i>${esc(t(k))}</span>`).join('');
-      q('.rp-message').textContent = message;
+      q('.rp-message').textContent = messageText();
       q('.rp-tooltip').hidden = true;
     }
+    // Refresh labels in place. Rebuilding the shell would discard search/route
+    // inputs, native selections and focus; only the derived views need a redraw.
+    function refresh() {
+      if (destroyed) return;
+      const active = el.ownerDocument.activeElement;
+      const key = ['focus','nav','action','chip','jump'].find(k => active?.dataset?.[k]);
+      const value = key && active.dataset[key];
+      const scrolls = ['.rp-list-body','.rp-results','.rp-chips'].map(s => {
+        const node = q(s); return [s, node.scrollTop, node.scrollLeft];
+      });
+      q('.rp-crumbs').setAttribute('aria-label', t('places'));
+      q('.rp-list').setAttribute('aria-label', t('places'));
+      q('[data-action="neighbors"]').textContent = t('neighbors');
+      q('.rp-route summary').textContent = t('route') + '…';
+      q('.rp-route-box .rp-hint').textContent = t('routeHint');
+      for (const [i, name] of ['from','to'].entries()) {
+        q(`[for="${uid}-${name}"]`).textContent = t(name);
+        const select = q(`[data-route-choice="${i}"]`);
+        select.setAttribute('aria-label', t(name));
+        if (select.options.length) select.options[0].textContent = t('choosePlace');
+      }
+      q('[data-action="geocode"]').textContent = t('findPlaces');
+      q('[data-action="route"]').textContent = t('addRoute');
+      q('.rp-route-disabled').textContent = t('route');
+      q('.rp-search label').textContent = t('search');
+      q('input[type=search]').placeholder = t('search');
+      q('.rp-list-note').textContent = t('listNote');
+      draw();
+      if (key && !active.isConnected) [...el.querySelectorAll(`[data-${key}]`)].find(n => n.dataset[key] === value)?.focus({preventScroll:true});
+      for (const [selector, top, left] of scrolls) {
+        const node = q(selector); node.scrollTop = top; node.scrollLeft = left;
+      }
+    }
+    const messageText = () => finding ? t('finding') : message.map(([key, vars]) => t(key, vars)).join(' ');
     function onChange(e) {
       const n = e.target;
       if (n.dataset.place) { model.setPlace(n.dataset.place, n.checked); changed(n.dataset.focus) }
@@ -178,7 +212,7 @@
     async function findRoute() {
       if (!opts.geocode || opts.routeEnabled === false) return;
       const version = ++routeVersion, button = q('[data-action="geocode"]');
-      button.disabled = true; q('.rp-message').textContent = t('finding');
+      button.disabled = true; finding = true; q('.rp-message').textContent = messageText();
       routePoints = [null, null]; q('[data-action="route"]').disabled = true;
       try {
         const queries = [...el.querySelectorAll('[data-route-query]')].map(n => n.value.trim());
@@ -190,10 +224,10 @@
           select.innerHTML = `<option value="">${esc(t('choosePlace'))}</option>` + list.map((p, j) => `<option value="${j}">${esc(p.name)}</option>`).join('');
           if (list.length === 1) { select.value = '0'; routePoints[i] = list[0] }
         });
-        message = routeChoices.some(list => !list.length) ? t('noPlace') : '';
+        message = routeChoices.some(list => !list.length) ? [['noPlace']] : [];
         q('[data-action="route"]').disabled = !routePoints.every(Boolean);
-      } catch { if (!destroyed && version === routeVersion) message = t('routeError') }
-      finally { if (!destroyed) { button.disabled = false; q('.rp-message').textContent = message } }
+      } catch { if (!destroyed && version === routeVersion) message = [['routeError']] }
+      finally { finding = false; if (!destroyed) { button.disabled = false; q('.rp-message').textContent = messageText() } }
     }
     function onClick(e) {
       const n = e.target.closest('button,[data-shape]');
@@ -210,15 +244,17 @@
       if (n.dataset.action === 'selectall') { model.selectAll(country,true); changed() }
       if (n.dataset.action === 'neighbors') {
         const ids = model.neighbors(); ids.forEach(id => model.setPlace(id, true));
-        message = ids.length ? t('neighborsAdded', {names: ids.map(id => model.places[id].name).join(', ')}) : t('noNeighbors'); changed();
+        message = ids.length ? [['neighborsAdded', {names: ids.map(id => model.places[id].name).join(', ')}]] : [['noNeighbors']]; changed();
       }
       if (n.dataset.action === 'geocode') findRoute();
       if (n.dataset.action === 'route' && opts.routeEnabled !== false && routePoints.every(Boolean)) {
         try {
           const ids = C.route(data, ...routePoints), added = ids.filter(model.available), skipped = ids.filter(id => !model.available(id));
           added.forEach(id => model.setPlace(id, true));
-          message = [added.length ? t('routeAdded', {names: added.map(id => model.places[id].name).join(', ')}) : '', skipped.length ? t('routeSkipped', {names: skipped.map(id => model.places[id].name).join(', ')}) : ''].filter(Boolean).join(' ') || t('noCrossing'); changed();
-        } catch { message = t('routeError'); q('.rp-message').textContent = message }
+          message = [added.length ? ['routeAdded', {names: added.map(id => model.places[id].name).join(', ')}] : null, skipped.length ? ['routeSkipped', {names: skipped.map(id => model.places[id].name).join(', ')}] : null].filter(Boolean);
+          if (!message.length) message = [['noCrossing']];
+          changed();
+        } catch { message = [['routeError']]; q('.rp-message').textContent = messageText() }
       }
     }
     function onKey(e) {
@@ -235,7 +271,7 @@
     el.addEventListener('keydown', onKey); el.addEventListener('pointerover', showTip); el.addEventListener('pointerout', hideTip);
     el.addEventListener('focusin', showTip); el.addEventListener('focusout', hideTip);
     draw(); opts.onChange?.(model.state());
-    return {state: () => model.state(), set: next => {
+    return {state: () => model.state(), refresh, set: next => {
       model.set(next);
       if (['selected','installed','locked'].some(key=>key in next)) changed();
       // Setup recalculates its own summary from onChange and calls set again.

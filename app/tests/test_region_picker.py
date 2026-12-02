@@ -5,6 +5,13 @@ import shutil
 import tempfile
 import subprocess
 import unittest
+import errno
+import os
+import signal
+import sys
+import time
+from unittest import mock
+from app.tests import picker_browser
 
 NODE = shutil.which('node')
 
@@ -109,6 +116,86 @@ try {{
                 server.server_close()
                 worker.join()
                 setup_stub.STUB = previous
+
+
+@unittest.skipUnless(os.name == 'posix' and shutil.which('bash'), 'needs POSIX process groups and bash')
+class BrowserShutdown(unittest.TestCase):
+    @unittest.skipUnless(picker_browser.CHROMIUM, 'needs Chromium')
+    def test_chromium_owns_its_process_group(self):
+        browser = picker_browser.Browser()
+        try:
+            self.assertEqual(os.getpgid(browser.process.pid), browser.process.pid)
+        finally:
+            browser.close()
+
+    def test_close_stops_a_term_resistant_profile_writer(self):
+        """A surviving child cannot recreate Default while cleanup removes it."""
+        with tempfile.TemporaryDirectory(prefix='picker-child-test-') as folder:
+            marker = Path(folder) / 'writer.pid'
+            browser = picker_browser.Browser.__new__(picker_browser.Browser)
+            browser.profile = tempfile.TemporaryDirectory(prefix='picker-profile-test-')
+            profile = Path(browser.profile.name)
+            child_code = '''import os, pathlib, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+pathlib.Path(sys.argv[2]).write_text(str(os.getpid()), encoding='utf-8')
+while True:
+    target = pathlib.Path(sys.argv[1]) / 'Default'
+    target.mkdir(parents=True, exist_ok=True)
+    (target / 'writer').write_bytes(b'profile data')
+    time.sleep(.01)
+'''
+            parent_code = '''import subprocess, sys, time
+subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2], sys.argv[3]])
+while True: time.sleep(1)
+'''
+            browser.process = subprocess.Popen([sys.executable, '-c', parent_code, child_code, str(profile), str(marker)],
+                                               start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            try:
+                deadline = time.monotonic() + 5
+                while not marker.exists() and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertTrue(marker.exists(), 'Profile writer did not start')
+                child = int(marker.read_text(encoding='utf-8'))
+                browser.close()
+                time.sleep(.1)
+                self.assertFalse(profile.exists(), 'Chromium child recreated the profile after close')
+                # A reparented dead child may still be a zombie until init reaps it.
+                stat = Path('/proc') / str(child) / 'stat'
+                if stat.exists():
+                    self.assertEqual(stat.read_text(encoding='utf-8').split()[2], 'Z', 'Profile writer survived close')
+            finally:
+                try:
+                    os.killpg(browser.process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                browser.process.wait(timeout=5)
+                assert browser.process.stdin is not None and browser.process.stdout is not None
+                browser.process.stdin.close()
+                browser.process.stdout.close()
+                time.sleep(.05)
+                browser.profile.cleanup()
+
+    def test_close_retries_only_transient_profile_cleanup_errors(self):
+        for errors, expected_calls in (([OSError(errno.ENOTEMPTY, 'Directory not empty'), None], 2),
+                                       ([OSError(errno.ENOTEMPTY, 'Directory not empty')] * 20, None),
+                                       ([PermissionError(errno.EACCES, 'Denied')], 1)):
+            with self.subTest(errors=len(errors)):
+                browser = picker_browser.Browser.__new__(picker_browser.Browser)
+                browser.process = mock.Mock(pid=123456)
+                browser.profile = mock.Mock()
+                browser.profile.cleanup.side_effect = errors
+                with mock.patch.object(picker_browser.os, 'killpg'), mock.patch.object(picker_browser.time, 'sleep'):
+                    if expected_calls == 2:
+                        browser.close()
+                    else:
+                        with self.assertRaises(OSError):
+                            browser.close()
+                calls = browser.profile.cleanup.call_count
+                if expected_calls is None:
+                    self.assertGreater(calls, 1)
+                    self.assertLess(calls, 20, 'Cleanup retries must be bounded')
+                else:
+                    self.assertEqual(calls, expected_calls)
 
 
 if __name__ == '__main__':

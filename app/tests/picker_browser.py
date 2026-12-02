@@ -4,11 +4,13 @@ Linux development checks only: Chromium's debugging pipe is passed through bash.
 All navigation is to the test stub or an explicitly supplied local library server.
 """
 import base64
+import errno
 import json
 import os
 from pathlib import Path
 import select
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -26,7 +28,8 @@ class Browser:
              '--disable-background-networking', '--no-first-run', '--no-default-browser-check',
              '--host-resolver-rules=MAP lastbook.invalid 127.0.0.1', '--no-proxy-server',
              '--remote-debugging-pipe', '--user-data-dir=' + self.profile.name, 'about:blank'],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            start_new_session=True)
         assert self.process.stdin is not None and self.process.stdout is not None
         self.buffer = b''
         self.serial = 0
@@ -91,12 +94,31 @@ class Browser:
         Path(path).write_bytes(base64.b64decode(image['data']))
 
     def close(self):
-        self.process.terminate()
+        # Chromium's children can outlive the main process and keep writing Default.
+        # The launcher owns this session, so never signal the test runner's group.
+        try:
+            os.killpg(self.process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
         try:
             self.process.wait(timeout=5)
         except subprocess.TimeoutExpired:
-            self.process.kill()
-            self.process.wait()
-        self.process.stdin.close()
-        self.process.stdout.close()
-        self.profile.cleanup()
+            pass
+        finally:
+            # Kill remaining children even when the main process exited promptly.
+            try:
+                os.killpg(self.process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            self.process.wait(timeout=5)
+            assert self.process.stdin is not None and self.process.stdout is not None
+            self.process.stdin.close()
+            self.process.stdout.close()
+        for attempt in range(6):
+            try:
+                self.profile.cleanup()
+                return
+            except OSError as error:
+                if error.errno not in (errno.ENOTEMPTY, errno.EEXIST) or attempt == 5:
+                    raise
+                time.sleep(.05 * (attempt + 1))
