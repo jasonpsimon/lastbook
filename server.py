@@ -22,7 +22,7 @@ requests, and adds a few read-only endpoints:
 
 Nothing in library-data is written. Caches go to derived/cache.
 """
-import argparse, functools, html, io, ipaddress, json, math, os, re, sqlite3, struct, sys, threading, time, traceback, urllib.parse, zlib
+import argparse, functools, hashlib, html, io, ipaddress, json, math, os, re, sqlite3, struct, sys, threading, time, traceback, urllib.parse, zlib
 from array import array
 from pathlib import Path
 
@@ -35,7 +35,7 @@ if __name__ == '__main__':  # --data must be known before the paths below are wo
 
 import engine.paths as lastbook_paths  # noqa: E402  (data folder and program folder can differ in the packaged app)
 from engine.paths import ro_uri  # noqa: E402
-from engine import saved_pages, address_search, encyclopedias  # noqa: E402
+from engine import saved_pages, address_search, encyclopedias, map_sets  # noqa: E402
 from engine.setup import api as setup_api  # noqa: E402  (the one module that may download: only when the person asks)
 from engine.setup import install as setup_install  # noqa: E402  (map units: namespaced multi-map storage)
 HERE = lastbook_paths.DATA  # holds derived/
@@ -734,7 +734,7 @@ def maps_public():
     else:
         names = list(reg['maps'])
     out = []
-    for name in names:
+    for name in sorted(names):
         g = geo_dir_for(name)
         label = (reg or {}).get('maps', {}).get(name, {}).get('label') if reg else None
         out.append({'name': name, 'label': label or name,
@@ -743,37 +743,22 @@ def maps_public():
     return out
 
 
+def installed_geo_dirs():
+    return map_sets.installed_geo_dirs(lastbook_paths.DATA)
+
+
+def _map_dbs(filename):
+    return map_sets.databases(lastbook_paths.DATA, filename)
+
+
 def _map_token():
-    """Changes when the active map or the registry changes, so the map's open database handles can be re-opened."""
-    try:
-        m = (lastbook_paths.DATA / setup_install.REGISTRY).stat().st_mtime
-    except OSError:
-        m = 0.0
-    return (setup_install.active_map(lastbook_paths.DATA), m)
+    return map_sets.data_token(lastbook_paths.DATA)
 
 
 def _map_db(attr, filename, query_only=False):
-    """A read-only handle to the active map's `filename` (None if it is absent), cached per thread and
-    re-opened when the active map changes."""
-    path = geo_dir() / filename
-    if not path.exists():
-        if hasattr(_tls, attr):
-            delattr(_tls, attr)
-        return None
-    tok = _map_token()
-    if getattr(_tls, attr, None) is None or getattr(_tls, attr + '_tok', None) != tok:
-        old = getattr(_tls, attr, None)
-        if old is not None:
-            try:
-                old.close()
-            except sqlite3.Error:
-                pass
-        db = sqlite3.connect(ro_uri(path), uri=True, check_same_thread=False)
-        if query_only:
-            db.execute('PRAGMA query_only=ON')
-        setattr(_tls, attr, db)
-        setattr(_tls, attr + '_tok', tok)
-    return getattr(_tls, attr)
+    """Compatibility helper for shared metadata. Map queries use _map_dbs instead."""
+    dbs = _map_dbs(filename)
+    return dbs[0] if dbs else None
 
 
 def mapdb():
@@ -784,36 +769,39 @@ def national_mapdb():
     return _map_db('national_map', 'national.sqlite', query_only=True)
 
 
-def national_status():
-    path = geo_dir() / 'national-status.json'
+def _national_status(g):
     try:
-        return json.loads(path.read_text(encoding='utf-8'))
+        return json.loads((g / 'national-status.json').read_text(encoding='utf-8'))
     except (OSError, ValueError):
-        return {'state':'not-built'}
+        return {'state': 'not-built'}
 
+
+def national_status():
+    statuses = [_national_status(s.geo) for s in installed_geo_dirs()]
+    state = 'building' if any(s.get('state') == 'building' for s in statuses) else 'complete' if any(s.get('state') == 'complete' for s in statuses) else 'not-built'
+    # Keep the first set's count for legacy callers. Per-set counts are reported by map_info;
+    # summing would count shared base and border features twice.
+    return {**statuses[0], 'state': state}
 
 SOCAL_CELL = 0.05
-_socal = {'cells': None, 'tok': None}
+_socal: dict = {'cells': None, 'tok': None}
 
 
 def socal_cells():
-    """0.05° cells holding detailed SoCal features; national rows inside them are duplicates and are skipped."""
+    """Shared detailed SoCal coverage. Reading map units never writes generated files."""
     tok = _map_token()
     if _socal['cells'] is None or _socal['tok'] != tok:
-        cache = geo_dir() / 'socal-cells.json'
-        try:
-            _socal['cells'] = set(json.loads(cache.read_text(encoding='utf-8')))
-        except (OSError, ValueError):
-            db = mapdb()
-            cells = set() if db is None else {r[0] for r in db.execute(
-                'SELECT DISTINCT CAST((minx+180)/? AS INT)*100000+CAST((miny+90)/? AS INT) FROM feat_idx WHERE maxx-minx<?',
-                (SOCAL_CELL, SOCAL_CELL, SOCAL_CELL))}
+        cells = set()
+        for unit in installed_geo_dirs():
             try:
-                cache.write_text(json.dumps(sorted(cells)))
-            except OSError:
-                pass
-            _socal['cells'] = cells
-        _socal['tok'] = tok
+                cells.update(json.loads((unit.geo / 'socal-cells.json').read_text(encoding='utf-8')))
+            except (OSError, ValueError):
+                db = map_sets.connection(lastbook_paths.DATA, unit.geo / 'map.sqlite')
+                if db is not None:
+                    cells.update(r[0] for r in db.execute(
+                        'SELECT DISTINCT CAST((minx+180)/? AS INT)*100000+CAST((miny+90)/? AS INT) FROM feat_idx WHERE maxx-minx<?',
+                        (SOCAL_CELL, SOCAL_CELL, SOCAL_CELL)))
+        _socal.update(cells=cells, tok=tok)
     return _socal['cells']
 
 
@@ -875,44 +863,43 @@ EXT = 512
 
 
 def terrain_tile(z, x, y):
-    """Elevation tile (terrain-RGB PNG) or None for open ocean / outside the data: zoom 4-12 nationwide (30 m),
-    zoom 13-17 from 1 m lidar around chosen places (tools/build_terrain_detail.py)."""
-    detail = z >= 13
-    db = _map_db('terrain_detail' if detail else 'terrain', 'terrain-detail.sqlite' if detail else 'terrain.sqlite')
-    if db is None:
-        return None
-    try:
-        row = db.execute('SELECT png FROM tile WHERE z=? AND x=? AND y=?', (z, x, y)).fetchone()
-    except sqlite3.OperationalError:  # still being created
-        return None
-    return row[0] if row else None
+    """Elevation PNG from the first installed set holding this tile."""
+    return map_sets.first_tile(lastbook_paths.DATA, 'terrain-detail.sqlite' if z >= 13 else 'terrain.sqlite', z, x, y)
 
 
 def crop_tile(z, x, y):
-    """Orchard / vineyard colour overlay (RGBA PNG) or None."""
-    db = _map_db('crops', 'crops.sqlite')
-    if db is None:
-        return None
-    try:
-        row = db.execute('SELECT png FROM tile WHERE z=? AND x=? AND y=?', (z, x, y)).fetchone()
-    except sqlite3.OperationalError:  # rebuilding
-        return None
-    return row[0] if row else None
+    """Orchard / vineyard colour overlay from all installed coverage."""
+    return map_sets.first_tile(lastbook_paths.DATA, 'crops.sqlite', z, x, y)
 
 
 def data_version():
-    """Changes whenever map data changes: the active map's identity (so switching maps busts the tile and
-    bucket caches), every 20 s while the national map builds, and when the map's databases are rewritten."""
-    status = national_status()
-    v = f"m{setup_install.active_map(lastbook_paths.DATA)}"
-    v += f"n{int(time.time() // 20)}" if status.get('state') == 'building' else f"n{status.get('features', 0)}"
-    g = geo_dir()
-    for f in (g / 'water.sqlite', g / 'water.sqlite-wal', g / 'crops.sqlite', g / 'terrain.sqlite', g / 'buildings.sqlite', g / 'buildings.sqlite-wal'):
-        try:
-            v += f".{int(f.stat().st_mtime) // 60}"
-        except OSError:
-            pass
-    return v
+    """Installed names and database mtimes invalidate all map caches, independent of active selection."""
+    token = _map_token()
+    building = any(_national_status(s.geo).get('state') == 'building' for s in installed_geo_dirs())
+    return hashlib.sha256(repr(token).encode('utf-8')).hexdigest()[:24] + (f'.{int(time.time() // 20)}' if building else '')
+
+
+def vector_rows(z, x, y):
+    """Rows actually drawn, unioned by global id within each source. Base rows are read only once."""
+    lon0, lat0, lon1, lat1 = tile_bounds(z, x, y)
+    pad = (lon1 - lon0) * .04
+    args = (lon0 - pad, lon1 + pad, lat0 - pad, lat1 + pad, z)
+    sql = ('SELECT f.id,f.layer,f.cls,f.name,f.minz,f.geom FROM feat_idx i JOIN feat f ON f.id=i.id '
+           'WHERE i.maxx>=? AND i.minx<=? AND i.maxy>=? AND i.miny<=? AND i.minz<=?')
+    rows = []
+    for filename in ('map.sqlite', 'national.sqlite', 'water.sqlite'):
+        dbs = _map_dbs(filename)
+        if filename == 'map.sqlite':
+            dbs = dbs[:1]  # this shared SoCal database is identical across sets
+        if filename == 'national.sqlite' and z >= 11:
+            c, cells = SOCAL_CELL, socal_cells()
+            if all(i * 100000 + j in cells for i in range(int((lon0 + 180) / c), int((lon1 + 180) / c) + 1)
+                   for j in range(int((lat0 + 90) / c), int((lat1 + 90) / c) + 1)):
+                continue
+        found = map_sets.union_rows(dbs, sql + ' ORDER BY f.id', args,
+                                    later_sql=sql + ' AND i.minz>8 ORDER BY f.id' if filename == 'national.sqlite' else None)
+        rows.extend((filename, *r) for r in found)
+    return rows
 
 
 def map_tile(z, x, y):
@@ -920,7 +907,7 @@ def map_tile(z, x, y):
     if z > 9 or national_status().get('state') != 'complete':
         return _map_tile(z, x, y, version)
     # zoomed-out tiles cover huge areas and are slow to assemble: keep them on disk once the data has settled
-    path = geo_dir() / f'tilecache/{version}/{z}/{x}/{y}.json'
+    path = lastbook_paths.DATA / f'derived/geo/tilecache/{version}/{z}/{x}/{y}.json'
     try:
         return path.read_bytes()
     except OSError:
@@ -937,11 +924,6 @@ def map_tile(z, x, y):
 
 @functools.lru_cache(maxsize=2048)
 def _map_tile(z, x, y, version):
-    db = mapdb()
-    if db is None:
-        return b'{"error":"map not built"}'
-    lon0, lat0, lon1, lat1 = tile_bounds(z, x, y)
-    pad = (lon1 - lon0) * 0.04
     n = 2 ** z
 
     def proj(lon, lat):
@@ -949,28 +931,10 @@ def _map_tile(z, x, y, version):
         s = math.sin(math.radians(max(-85, min(85, lat))))
         py = ((0.5 - math.log((1 + s) / (1 - s)) / (4 * math.pi)) * n - y) * EXT
         return px, py
-    rows = db.execute('SELECT f.layer,f.cls,f.name,f.geom FROM feat_idx i JOIN feat f ON f.id=i.id '
-                      'WHERE i.maxx>=? AND i.minx<=? AND i.maxy>=? AND i.miny<=? AND i.minz<=? ORDER BY f.id',
-                      (lon0 - pad, lon1 + pad, lat0 - pad, lat1 + pad, z)).fetchall()
-    national = national_mapdb()
-    if national is not None and z >= 11:
-        c = SOCAL_CELL
-        cells = socal_cells()
-        if all(i * 100000 + j in cells for i in range(int((lon0 + 180) / c), int((lon1 + 180) / c) + 1)
-               for j in range(int((lat0 + 90) / c), int((lat1 + 90) / c) + 1)):
-            national = None  # fully covered by the detailed SoCal map
-    if national is not None:
-        rows += national.execute('SELECT f.layer,f.cls,f.name,f.geom FROM feat_idx i JOIN feat f ON f.id=i.id '
-                      'WHERE i.maxx>=? AND i.minx<=? AND i.maxy>=? AND i.miny<=? AND i.minz<=? ORDER BY f.id',
-                      (lon0 - pad, lon1 + pad, lat0 - pad, lat1 + pad, z)).fetchall()
-    wdb = _map_db('water', 'water.sqlite')
-    if wdb is not None:  # NHD lakes, reservoirs, ponds and marsh outlines
-        rows += wdb.execute('SELECT f.layer,f.cls,f.name,f.geom FROM feat_idx i JOIN feat f ON f.id=i.id '
-                            'WHERE i.maxx>=? AND i.minx<=? AND i.maxy>=? AND i.miny<=? AND i.minz<=?',
-                            (lon0 - pad, lon1 + pad, lat0 - pad, lat1 + pad, z)).fetchall()
+    rows = vector_rows(z, x, y)
     layers = {}
     tol = 2.0 if z <= 6 else 1.2 if z <= 9 else 0.7 if z < 15 else 0.4
-    for layer, cls, name, geom in rows:
+    for source, id_, layer, cls, name, minz, geom in rows:
         if layer == 'bldg' and z < 15:
             continue
         parts = unpack(geom)
@@ -1003,70 +967,70 @@ def _map_tile(z, x, y, version):
 
 @functools.lru_cache(maxsize=192)
 def ms_bucket(x14, y14, version):
-    """Microsoft footprints filed under zoom-14 tile x14/y14: [(minX, maxX, minY, maxY, height_dm, pts)].
-    version (data_version()) is only part of the cache key, so a rebuilt database is never served stale."""
-    db = _map_db('bldg', 'buildings.sqlite')
-    if db is None:
-        return []
+    """All packed footprints in a bucket, deduplicated across overlapping sets."""
     out = []
-    for (data,) in db.execute('SELECT data FROM bldg WHERE x=? AND y=?', (x14, y14)):
-        a = array('i'); a.frombytes(zlib.decompress(data)); i = 0
-        while i < len(a):
-            n, h, X, Y = a[i], a[i + 1], a[i + 2], a[i + 3]; i += 4
-            pts = [(X, Y)]
-            for _ in range(n - 1):
-                X += a[i]; Y += a[i + 1]; i += 2; pts.append((X, Y))
-            xs = [p[0] for p in pts]; ys = [p[1] for p in pts]
-            out.append((min(xs), max(xs), min(ys), max(ys), h, pts))
+    for record in _building_records('bldg', x14, y14):
+        a = array('i'); a.frombytes(record)
+        n, h, X, Y = a[:4]
+        pts = [(X, Y)]
+        for i in range(4, 2*n+2, 2):
+            X += a[i]; Y += a[i+1]; pts.append((X, Y))
+        xs = [p[0] for p in pts]; ys = [p[1] for p in pts]
+        out.append((min(xs), max(xs), min(ys), max(ys), h, pts))
+    return out
+
+
+def _building_records(table, x, y):
+    """These files have no building ids. Packed records retain global geometry and heights."""
+    seen, out = set(), []
+    for db in _map_dbs('buildings.sqlite'):
+        try:
+            rows = db.execute(f'SELECT data FROM {table} WHERE x=? AND y=?', (x, y))
+            for data, in rows:
+                raw = zlib.decompress(data)
+                offset = 0
+                while offset < len(raw):
+                    n = struct.unpack_from('<i', raw, offset)[0]
+                    end = offset + (2*n + (4 if table == 'bldg_osm' else 2))*4
+                    if n < 1 or end > len(raw):
+                        raise ValueError('Invalid packed building record')
+                    record = raw[offset:end]
+                    if record not in seen:
+                        seen.add(record)
+                        out.append(record)
+                    offset = end
+        except sqlite3.OperationalError:
+            pass  # optional table not built yet
     return out
 
 
 def aerial_tile(z, x, y):
-    """JPEG/PNG bytes of the aerial photo tile, or None: zoom 0-16 from tools/fetch_aerial.py (national),
-    zoom 17-19 from tools/build_aerial_coast.py (25 cm NOAA coastal photos) where it has them, otherwise
-    tools/fetch_aerial_detail.py (full detail around chosen places)."""
-    for filename, attr in (('aerial-coast.sqlite', 'aerial_coast'), ('aerial-detail.sqlite', 'aerial_detail')) if z >= 17 else (('aerial.sqlite', 'aerial'),):
-        db = _map_db(attr, filename)
-        if db is None:
-            continue
-        try:
-            r = db.execute('SELECT jpg FROM tile WHERE z=? AND x=? AND y=?', (z, x, y)).fetchone()
-        except sqlite3.Error:
-            continue
-        if r:
-            return r[0]
+    """Photo bytes from the first installed set holding a tile at this resolution."""
+    for filename in ('aerial-coast.sqlite', 'aerial-detail.sqlite') if z >= 17 else ('aerial.sqlite',):
+        data = map_sets.first_tile(lastbook_paths.DATA, filename, z, x, y, column='jpg')
+        if data is not None:
+            return data
     return None
 
 
 def aerial_coast_building():
-    """Is tools/build_aerial_coast.py writing aerial-coast.sqlite right now (no 'built' stamp yet)?"""
-    db = _map_db('aerial_coast', 'aerial-coast.sqlite')
-    try:
-        return db is not None and db.execute("SELECT 1 FROM meta WHERE key='built'").fetchone() is None
-    except sqlite3.Error:
-        return False
+    for db in _map_dbs('aerial-coast.sqlite'):
+        try:
+            if db.execute("SELECT 1 FROM meta WHERE key='built'").fetchone() is None:
+                return True
+        except sqlite3.Error:
+            pass
+    return False
 
 
 def bldg3d(x14, y14):
-    """Every footprint (with height) centred in zoom-14 tile x14/y14, for the 3D view, as little-endian int32:
-    [number of Microsoft ints] + Microsoft records [npts, height_dm, X0, Y0, dX1, dY1, ...] (SoCal included)
-    + OpenStreetMap records [npts, height_dm, min_height_dm, is_part, X0, Y0, ...] (tools/build_osm_heights.py)."""
-    db = _map_db('bldg', 'buildings.sqlite')
-    if db is None:
-        return b''
-    def rows(table):
-        try:
-            return [zlib.decompress(d) for (d,) in db.execute(f'SELECT data FROM {table} WHERE x=? AND y=?', (x14, y14))]
-        except sqlite3.OperationalError:  # table not built yet
-            return []
-    ms = b''.join(rows('bldg') + rows('bldg_socal'))
-    return struct.pack('<i', len(ms) // 4) + ms + b''.join(rows('bldg_osm'))
+    """Union the packed Microsoft and OpenStreetMap records from every installed set."""
+    ms = b''.join(dict.fromkeys(_building_records('bldg', x14, y14) + _building_records('bldg_socal', x14, y14)))
+    return struct.pack('<i', len(ms)//4) + ms + b''.join(_building_records('bldg_osm', x14, y14))
 
 
 def ms_buildings(layers, z, x, y, tol, version):
     """Add national building footprints (outside the detailed SoCal map) to a z>=15 tile."""
-    if not (geo_dir() / 'buildings.sqlite').exists():
-        return
     span = 1 << (30 - z); pad = span // 25
     X0, Y0 = x * span - pad, y * span - pad
     X1, Y1 = X0 + span + 2 * pad, Y0 + span + 2 * pad
@@ -1119,65 +1083,88 @@ RESOURCE_KINDS = {'mineral', 'oil_gas_well', 'boat_launch', 'fish_stocking', 'da
 
 
 def resource_dbs(kinds):
-    """Point databases holding these resource kinds: the library's resource atlas and the derived water inventory."""
+    """All installed atlases and derived resource inventories, in stable order."""
+    kinds = set(kinds)
     water = {'dam', 'reservoir', 'lake', 'pond'}
-    g = geo_dir()
+    paths = []
+    for unit in installed_geo_dirs():
+        if kinds - water - CROP_KINDS:
+            paths.append(unit.atlas)
+        if kinds & water:
+            paths.append(unit.geo / 'water.sqlite')
+        if kinds & CROP_KINDS:
+            paths.append(unit.geo / 'crops.sqlite')
+    return list(dict.fromkeys(path for path in paths if path.exists()))
+
+
+def _resource_rows(west, south, east, north, kinds):
+    """Deduplicate source records before clustering, ranking or limiting."""
+    out, seen = [], set()
+    if not kinds:
+        return out
+    for path in resource_dbs(kinds):
+        db = map_sets.connection(lastbook_paths.DATA, path)
+        if db is None:
+            continue
+        sql = ('SELECT r.id,r.kind,r.name,r.lat,r.lon,r.detail,r.source,r.source_id '
+               'FROM spatial s CROSS JOIN resource r ON r.id=s.id '
+               'WHERE s.minx>=? AND s.maxx<=? AND s.miny>=? AND s.maxy<=? '
+               'AND r.kind IN (%s)' % ','.join('?' * len(kinds)))
+        for row in db.execute(sql, (west, east, south, north, *kinds)):
+            key = (row[6], row[7]) if row[7] not in (None, '') else (path.name, row[0])
+            if key not in seen:
+                seen.add(key)
+                out.append(row)
+    return out
+
+
+def _resource_groups(west, south, east, north, kinds, cx, cy):
+    groups = {}
+    for id_, k, name, lat, lon, detail, source, source_id in _resource_rows(west, south, east, north, kinds):
+        g = 3 if k in CROP_KINDS and cx > 1e-5 else 1
+        key = (k, int((lon + 180) / (cx*g)), int((lat + 90) / (cy*g)))
+        groups.setdefault(key, []).append((name, lat, lon, detail, source, source_id if source_id not in (None, '') else id_))
     out = []
-    if set(kinds) - water - CROP_KINDS and atlas_path().exists():
-        out.append(atlas_path())
-    if set(kinds) & water and (g / 'water.sqlite').exists():
-        out.append(g / 'water.sqlite')
-    if set(kinds) & CROP_KINDS and (g / 'crops.sqlite').exists():
-        out.append(g / 'crops.sqlite')
+    for (kind, _, _), rows in groups.items():
+        name, _, _, detail, source, _ = rows[0]
+        n = len(rows)
+        sites = len({r[0] if kind == 'fish_stocking' else (r[4], r[5]) for r in rows})
+        out.append((kind, n, sum(r[1] for r in rows)/n, sum(r[2] for r in rows)/n,
+                    min(r[2] for r in rows), max(r[2] for r in rows), min(r[1] for r in rows), max(r[1] for r in rows),
+                    name, detail, source, sites))
     return out
 
 
 def resource_near(lat, lon, cls, limit):
+    radius, rows = .15, []
+    while radius <= 19.2:
+        rows = _resource_rows(lon-radius, lat-radius, lon+radius, lat+radius, [cls])
+        if cls == 'fish_stocking':
+            rows = list({(r[2], round(r[3], 3), round(r[4], 3), json.loads(r[5]).get('FishType')): r for r in rows}.values())
+        if len(rows) >= limit:
+            break
+        radius *= 2
     out = []
-    for path in resource_dbs([cls]):
-        with sqlite3.connect(ro_uri(path), uri=True) as db:
-            radius = .15
-            rows = []
-            while radius <= 19.2:
-                rows = db.execute("SELECT r.name,r.lat,r.lon,r.detail,r.source FROM spatial s CROSS JOIN resource r ON r.id=s.id WHERE r.kind=? AND s.minx>=? AND s.maxx<=? AND s.miny>=? AND s.maxy<=?", (cls,lon-radius,lon+radius,lat-radius,lat+radius)).fetchall()
-                if cls == 'fish_stocking':
-                    rows = list({(r[0], round(r[1], 3), round(r[2], 3), json.loads(r[3]).get('FishType')): r for r in rows}.values())
-                if len(rows) >= limit:
-                    break
-                radius *= 2
-            for name, y, x, raw, source in rows:
-                detail = json.loads(raw)
-                summary = _resource_summary(cls, detail) + (' · historical stocking record' if cls == 'fish_stocking' else '')
-                dist, brg = haversine(lat, lon, y, x)
-                out.append({'cls':cls,'label':HELP[cls],'name':name,'lat':y,'lon':x,'km':round(dist,2),'dir':brg,'detail':summary,'source':source})
-    return sorted(out, key=lambda p:p['km'])[:limit]
+    for id_, kind, name, y, x, raw, source, source_id in rows:
+        summary = _resource_summary(cls, json.loads(raw)) + (' · historical stocking record' if cls == 'fish_stocking' else '')
+        dist, brg = haversine(lat, lon, y, x)
+        out.append({'cls': cls, 'label': HELP[cls], 'name': name, 'lat': y, 'lon': x, 'km': round(dist, 2), 'dir': brg,
+                    'detail': summary, 'source': source})
+    return sorted(out, key=lambda r: r['km'])[:limit]
 
 
 def resource_view(west, south, east, north, zoom, kinds):
-    path = atlas_path()
-    if not path.exists():
-        return {'points': [], 'records': 0}
     kinds = [k for k in kinds if k in RESOURCE_KINDS]
     if not kinds:
         return {'points': [], 'records': 0}
-    west, east = max(-180, west), min(180, east)
-    south, north = max(-85, south), min(85, north)
     cell = 180 / (2 ** max(3, min(18, zoom)))
-    query = """SELECT r.kind,AVG(r.lat),AVG(r.lon),COUNT(*),r.name,r.detail,r.source,COUNT(DISTINCT CASE WHEN r.kind='fish_stocking' THEN r.name ELSE r.source_id END)
-        FROM spatial s CROSS JOIN resource r ON r.id=s.id
-        WHERE s.minx>=? AND s.maxx<=? AND s.miny>=? AND s.maxy<=?
-        AND r.kind IN (%s)
-        GROUP BY r.kind, CAST((r.lon+180)/? AS INTEGER), CAST((r.lat+90)/? AS INTEGER)
-        ORDER BY COUNT(*) DESC LIMIT 2001""" % ','.join('?' for _ in kinds)
-    db = sqlite3.connect(ro_uri(path), uri=True)
-    try:
-        rows = db.execute(query, (west,east,south,north,*kinds,cell,cell)).fetchall()
-    finally:
-        db.close()
-    points = [{'cls':k,'lat':lat,'lon':lon,'count':sites,'record_count':n,'name':name if sites==1 else f'{sites:,} locations',
-               'label':HELP[k],'detail':json.loads(detail) if sites==1 else {},'source':source}
-              for k,lat,lon,n,name,detail,source,sites in rows[:2000]]
-    return {'points':points, 'records':sum(p['record_count'] for p in points), 'truncated':len(rows)>2000}
+    rows = _resource_groups(max(-180, west), max(-85, south), min(180, east), min(85, north), kinds, cell, cell)
+    rows.sort(key=lambda r: -r[1])
+    points = [{'cls': k, 'lat': lat, 'lon': lon, 'count': sites, 'record_count': n,
+               'name': name if sites == 1 else f'{sites:,} locations', 'label': HELP[k],
+               'detail': json.loads(detail) if sites == 1 else {}, 'source': source}
+              for k, n, lat, lon, x0, x1, y0, y1, name, detail, source, sites in rows[:2000]]
+    return {'points': points, 'records': sum(p['record_count'] for p in points), 'truncated': len(rows) > 2000}
 
 
 CLUSTER_PX = 46
@@ -1211,25 +1198,41 @@ def socal_classes():
 
 
 def _poi_sources(west, south, east, north):
-    """(connection, skip-SoCal-duplicates) pairs for service points."""
+    """(connection, skip-SoCal-duplicates) pairs, including all national sets."""
     out = []
-    if mapdb() is not None and east >= -121.4 and west <= -114.1 and north >= 32.5 and south <= 35.9:
-        out.append((mapdb(), False))
-    nat = national_mapdb()
-    if nat is not None:
-        dedupe = east >= -121.4 and west <= -114.1 and north >= 32.5 and south <= 35.9 and mapdb() is not None
+    local = mapdb()
+    overlap = east >= -121.4 and west <= -114.1 and north >= 32.5 and south <= 35.9
+    if local is not None and overlap:
+        out.append((local, False))
+    for nat in _map_dbs('national.sqlite'):
+        dedupe = overlap and local is not None
         if dedupe:
             classes, cells = socal_classes(), socal_cells()
-            cell_size = SOCAL_CELL
-
             def is_duplicate(cls, lon, lat):
-                cell = int((lon + 180) / cell_size) * 100000 + int((lat + 90) / cell_size)
+                cell = int((lon + 180) / SOCAL_CELL) * 100000 + int((lat + 90) / SOCAL_CELL)
                 return int(cls in classes and cell in cells)
-
-            # Capture the active map once; SQLite calls this for every national point in view.
-            # Re-registering also covers a connection reopened after switching maps.
             nat.create_function('socal', 3, is_duplicate, deterministic=True)
         out.append((nat, dedupe))
+    return out
+
+
+def _service_rows(west, south, east, north, kinds):
+    """Union POIs by global id before counting or limiting. Old fixtures without ids use rowid."""
+    if not kinds:
+        return []
+    q = ','.join('?' * len(kinds))
+    out, seen = [], set()
+    local = mapdb()
+    for db, dedupe in _poi_sources(west, south, east, north):
+        # rowid aliases the global INTEGER PRIMARY KEY in published national databases.
+        sql = (f'SELECT rowid,cls,name,lon,lat FROM poi WHERE cls IN ({q}) '
+               f'AND lon BETWEEN ? AND ? AND lat BETWEEN ? AND ?'
+               f'{" AND socal(cls,lon,lat)=0" if dedupe else ""}')
+        for id_, cls, name, lon, lat in db.execute(sql, (*kinds, west, east, south, north)):
+            key = ('local' if db is local else 'national', id_)
+            if key not in seen:
+                seen.add(key)
+                out.append((cls, name, lon, lat))
     return out
 
 
@@ -1265,26 +1268,10 @@ def _pins(west, south, east, north, cx, cy, kinds, version):
         c['kinds'][kind] = c['kinds'].get(kind, 0) + sites
         b = c['bbox']; c['bbox'] = [min(b[0], x0), min(b[1], y0), max(b[2], x1), max(b[3], y1)]
 
-    if services:
-        q = ','.join('?' * len(services))
-        for db, dedupe in _poi_sources(west, south, east, north):
-            sql = (f'SELECT cls,COUNT(*),AVG(lat),AVG(lon),MIN(lon),MAX(lon),MIN(lat),MAX(lat),MIN(name) FROM poi '
-                   f'WHERE cls IN ({q}) AND lon BETWEEN ? AND ? AND lat BETWEEN ? AND ?{" AND socal(cls,lon,lat)=0" if dedupe else ""} '
-                   f'GROUP BY cls, CAST((lon+180)/? AS INT), CAST((lat+90)/? AS INT)')
-            for k, n, la, lo, x0, x1, y0, y1, name in db.execute(sql, (*services, west, east, south, north, cx, cy)):
-                add(k, n, n, la, lo, x0, x1, y0, y1, name or '', {}, '')
-    for path in resource_dbs(resources):
-        rdb = sqlite3.connect(ro_uri(path), uri=True)
-        try:
-            sql = ("SELECT r.kind,COUNT(*),AVG(r.lat),AVG(r.lon),MIN(r.lon),MAX(r.lon),MIN(r.lat),MAX(r.lat),r.name,r.detail,r.source,"
-                   "COUNT(DISTINCT CASE WHEN r.kind='fish_stocking' THEN r.name ELSE r.source_id END) "
-                   "FROM spatial s CROSS JOIN resource r ON r.id=s.id WHERE s.minx>=? AND s.maxx<=? AND s.miny>=? AND s.maxy<=? "
-                   "AND r.kind IN (%s) GROUP BY r.kind, CAST((r.lon+180)/? AS INT), CAST((r.lat+90)/? AS INT)" % ','.join('?' * len(resources)))
-            g = 3 if path.name == 'crops.sqlite' and cx > 1e-5 else 1  # farm blocks are dense: group them more coarsely (the colour overlay shows the detail)
-            for k, n, la, lo, x0, x1, y0, y1, name, detail, source, sites in rdb.execute(sql, (west, east, south, north, *resources, cx * g, cy * g)):
-                add(k, n, sites, la, lo, x0, x1, y0, y1, name or '', json.loads(detail or '{}') if sites == 1 else {}, source or '')
-        finally:
-            rdb.close()
+    for k, name, lo, la in _service_rows(west, south, east, north, services):
+        add(k, 1, 1, la, lo, lo, lo, la, la, name or '', {}, '')
+    for k, n, la, lo, x0, x1, y0, y1, name, detail, source, sites in _resource_groups(west, south, east, north, resources, cx, cy):
+        add(k, n, sites, la, lo, x0, x1, y0, y1, name or '', json.loads(detail or '{}') if sites == 1 else {}, source or '')
     out = []
     for c in cells.values():
         c['lat'] /= c['count']; c['lon'] /= c['count']
@@ -1323,22 +1310,12 @@ def members(west, south, east, north, kinds, lat, lon, limit=60):
     resources = [k for k in kinds if k in RESOURCE_KINDS]
     rows = []
     eps = 1e-4  # the R-tree keeps float32 bounds (~1e-5° error)
-    if services:
-        q = ','.join('?' * len(services))
-        for db, dedupe in _poi_sources(west, south, east, north):
-            rows += [{'cls': c, 'label': HELP.get(c, c), 'name': n or '', 'lon': x, 'lat': y, 'summary': '', 'detail': {}, 'source': ''}
-                     for c, n, x, y in db.execute(f'SELECT cls,name,lon,lat FROM poi WHERE cls IN ({q}) AND lon BETWEEN ? AND ? AND lat BETWEEN ? AND ?'
-                                                  f'{" AND socal(cls,lon,lat)=0" if dedupe else ""} LIMIT 2000',
-                                                  (*services, west - eps, east + eps, south - eps, north + eps))]
-    for path in resource_dbs(resources):
-        with sqlite3.connect(ro_uri(path), uri=True) as rdb:
-            for k, n, y, x, d, src in rdb.execute(
-                    "SELECT r.kind,r.name,r.lat,r.lon,r.detail,r.source FROM spatial s CROSS JOIN resource r ON r.id=s.id "
-                    "WHERE s.minx>=? AND s.maxx<=? AND s.miny>=? AND s.maxy<=? AND r.kind IN (%s) LIMIT 2000" % ','.join('?' * len(resources)),
-                    (west - eps, east + eps, south - eps, north + eps, *resources)):
-                detail = json.loads(d or '{}')
-                rows.append({'cls': k, 'label': HELP[k], 'name': n or '', 'lat': y, 'lon': x, 'detail': detail,
-                             'summary': _resource_summary(k, detail), 'source': src or ''})
+    rows += [{'cls': c, 'label': HELP.get(c, c), 'name': n or '', 'lon': x, 'lat': y, 'summary': '', 'detail': {}, 'source': ''}
+             for c, n, x, y in _service_rows(west - eps, south - eps, east + eps, north + eps, services)]
+    for id_, k, n, y, x, d, src, source_id in _resource_rows(west - eps, south - eps, east + eps, north + eps, resources):
+        detail = json.loads(d or '{}')
+        rows.append({'cls': k, 'label': HELP[k], 'name': n or '', 'lat': y, 'lon': x, 'detail': detail,
+                     'summary': _resource_summary(k, detail), 'source': src or ''})
     rows = [r for r in rows if r['cls'] in RESOURCE_KINDS] + dedupe_named([r for r in rows if r['cls'] not in RESOURCE_KINDS])
     for r in rows:
         r['km'], r['dir'] = haversine(lat, lon, r['lat'], r['lon'])
@@ -1348,25 +1325,15 @@ def members(west, south, east, north, kinds, lat, lon, limit=60):
 
 
 def near(lat, lon, classes, limit=8):
-    db = mapdb()
     limit = max(1, min(limit, 50))
     out = []
     for cls in classes:
         if cls in RESOURCE_KINDS:
             out.extend(resource_near(lat, lon, cls, limit))
             continue
-        sources = [d for d in (db, national_mapdb()) if d is not None]
-        d = 0.02
-        rows = []
+        d, rows = .02, []
         while d < 1.5 and len(rows) < limit:
-            rows = []
-            for source in sources:
-                found = source.execute('SELECT cls,name,lon,lat FROM poi WHERE cls=? AND lon BETWEEN ? AND ? AND lat BETWEEN ? AND ?',
-                                       (cls, lon - d, lon + d, lat - d, lat + d)).fetchall()
-                if source is not db and db is not None and cls in socal_classes():
-                    found = [r for r in found if not in_socal(r[2], r[3])]
-                rows.extend(found)
-            rows = list({(r[0],r[1],round(r[2],5),round(r[3],5)):r for r in rows}.values())
+            rows = _service_rows(lon - d, lat - d, lon + d, lat + d, [cls])
             d *= 2
         for c, name, x, y in rows:
             dist, brg = haversine(lat, lon, y, x)
@@ -1412,34 +1379,33 @@ def word_sets(words):
             yield words[:i] + words[i + 1:]
 
 
-def water_places(q, limit=10, near=None):
+def _water_places(g, q, limit=10, near=None):
     """Named lakes, reservoirs and dams matching the query (generic words like 'lake' only help ranking)."""
-    path = geo_dir() / 'water.sqlite'
+    path = g / 'water.sqlite'
     if not path.exists():
         return []
     words = [w.lower() for w in re.findall(r'\w+', q)]
     core = [w for w in words if w not in WATER_WORDS]
     if not core:
         return []
-    db = sqlite3.connect(ro_uri(path), uri=True)
+    db = map_sets.connection(lastbook_paths.DATA, path)
+    if db is None:
+        return []
     try:
-        try:
-            rows, full = [], False
-            for ws in word_sets(core):
-                if rows and len(ws) < len(core) and full:
-                    break  # every word matched: no need to loosen
-                if ws:
-                    rows += db.execute('SELECT r.kind,r.name,r.lat,r.lon,r.detail FROM water_fts f JOIN resource r ON r.id=f.rowid WHERE water_fts MATCH ? LIMIT 6000',
-                                       (' '.join('"%s"*' % w.replace('"', '') for w in ws),)).fetchall()
-                    if len(ws) == len(core):
-                        full = bool(rows)
-            rows = list(dict.fromkeys(rows))
-        except sqlite3.OperationalError:  # index not built yet (import still running): slower scan
-            cond = ' AND '.join("(r.name LIKE ? OR (r.kind='dam' AND r.detail LIKE ?))" for _ in core)
-            rows = db.execute(f"SELECT r.kind,r.name,r.lat,r.lon,r.detail FROM resource r WHERE r.kind IN ('dam','reservoir','lake') AND r.name!='' AND {cond} LIMIT 300",
-                              [x for w in core for x in (f'%{w}%', f'%{w}%')]).fetchall()
-    finally:
-        db.close()
+        rows, full = [], False
+        for ws in word_sets(core):
+            if rows and len(ws) < len(core) and full:
+                break  # every word matched: no need to loosen
+            if ws:
+                rows += db.execute('SELECT r.kind,r.name,r.lat,r.lon,r.detail FROM water_fts f JOIN resource r ON r.id=f.rowid WHERE water_fts MATCH ? LIMIT 6000',
+                                   (' '.join('"%s"*' % w.replace('"', '') for w in ws),)).fetchall()
+                if len(ws) == len(core):
+                    full = bool(rows)
+        rows = list(dict.fromkeys(rows))
+    except sqlite3.OperationalError:  # index not built yet (import still running): slower scan
+        cond = ' AND '.join("(r.name LIKE ? OR (r.kind='dam' AND r.detail LIKE ?))" for _ in core)
+        rows = db.execute(f"SELECT r.kind,r.name,r.lat,r.lon,r.detail FROM resource r WHERE r.kind IN ('dam','reservoir','lake') AND r.name!='' AND {cond} LIMIT 300",
+                          [x for w in core for x in (f'%{w}%', f'%{w}%')]).fetchall()
     out = []
     for kind, name, lat, lon, raw in rows:
         d = json.loads(raw or '{}')
@@ -1455,59 +1421,84 @@ def water_places(q, limit=10, near=None):
         out.append((score, {'name': name, 'kind': {'dam': 'Dam', 'reservoir': 'Reservoir', 'lake': 'Lake'}[kind],
                             'detail': (where or 'United States') + extra + away, 'lat': lat, 'lon': lon, 'source': 'water', 'onMap': True}))
     out.sort(key=lambda t: -t[0])
-    return [o for _, o in out[:limit]]
+    return out
+
+
+def water_places(q, limit=10, near=None):
+    scored = [r for s in installed_geo_dirs() for r in _water_places(s.geo, q, limit, near)]
+    out, seen = [], set()
+    for score, row in sorted(scored, key=lambda r: -r[0]):
+        key = (row['name'], row['kind'], row['lat'], row['lon'])
+        if key not in seen:
+            seen.add(key)
+            out.append(row)
+    return out[:limit]
 
 
 def places(q, limit=20, near=None):
-    address_geo = lastbook_paths.DATA / 'derived' / 'geo'
+    address_dirs = []
+    seen_dirs = set()
+    for g in [lastbook_paths.DATA / 'derived/geo'] + [s.geo for s in installed_geo_dirs()]:
+        if g.resolve() not in seen_dirs:
+            seen_dirs.add(g.resolve())
+            address_dirs.append(g)
+
+    def addresses():
+        rows = [r for g in address_dirs for r in address_search.find_addresses(q, g, limit=min(limit, 8), near=near)]
+        rows = list({(r['name'], r['lat'], r['lon']): r for r in rows}.values())
+        def rank(r):
+            us = bool(re.match(r'^\d[\w-]*\s', r['name']))
+            street = re.sub(r'^\S+\s+' if us else r'\s+\d+\w*$', '', r['name'])
+            normalize = address_search.normalize if us else address_search.normalize_de
+            detail = r['detail'].split(', ')
+            state, city = (detail[1] if len(detail) > 1 else '', detail[0]) if us else ('', r['detail'])
+            distance = (r['lat'] - near[0])**2 + ((r['lon'] - near[1])*math.cos(math.radians(near[0])))**2 if near else 0
+            return len(normalize(street)), distance, state, city, street
+        return sorted(rows, key=rank)[:min(limit, 8)]
     if address_search.is_address_query(q):
-        found = address_search.find_addresses(q, address_geo, limit=min(limit, 8), near=near)
-        if found or not address_search.is_german_postcode_query(q, address_geo):
+        found = addresses()
+        if found or not any(address_search.is_german_postcode_query(q, g) for g in address_dirs):
             return found    # '10117 Berlin' is number-first too, but a place where a German index knows it
     elif address_search.is_german_address_query(q):
         # 'Unter den Linden 77' and 'Route 66' look alike: an address only when an installed index has that house
-        found = address_search.find_addresses(q, address_geo, limit=min(limit, 8), near=near)
+        found = addresses()
         if found:
             return found
-    path = geo_dir() / 'places.sqlite'
-    if not path.exists():
-        return []
     words = re.findall(r'\w+', q)
     if not words:
         return []
     rows = []
     full = False
-    db = sqlite3.connect(ro_uri(path), uri=True)
-    try:  # closed here, so the file can be removed or replaced afterwards (Windows refuses while it is open)
+    for db in _map_dbs('places.sqlite'):
+        full = False
         for ws in word_sets(words):
             if full and len(ws) < len(words):
-                break  # every word matched somewhere: no need to loosen
+                break
             if not ws:
                 continue
-            rows += db.execute('SELECT p.name,p.kind,p.detail,p.lat,p.lon,p.rank,p.source FROM place_fts f JOIN place p ON p.id=f.rowid '
+            found = db.execute('SELECT p.name,p.kind,p.detail,p.lat,p.lon,p.rank,p.source FROM place_fts f JOIN place p ON p.id=f.rowid '
                                'WHERE place_fts MATCH ? ORDER BY p.rank, bm25(place_fts) LIMIT 200',
                                (' '.join('"%s"*' % w.replace('"', '') for w in ws),)).fetchall()
+            rows += found
             if len(ws) == len(words):
-                full = bool(rows)
-    finally:
-        db.close()
+                full = bool(found)
     rows = list(dict.fromkeys(rows))
     def norm(t):
         return ' '.join(re.sub(r'\bsaint\b', 'st', re.sub(r'[^\w ]+', ' ', t.lower())).split())
     ql = norm(q)
-    nat = national_mapdb()
+    nationals = _map_dbs('national.sqlite')
     size = {}
 
     def importance(r):
         # GNIS has no population: use OpenStreetMap's city/town tag near the same point so the big Springfield comes first
-        if nat is None or norm(r[0]) != ql or len(size) > 80:
+        if not nationals or norm(r[0]) != ql or len(size) > 80:
             return 3
         k = (round(r[3], 2), round(r[4], 2))
         if k not in size:
-            hit = nat.execute("SELECT MIN(CASE f.cls WHEN 'city' THEN 0 WHEN 'town' THEN 1 ELSE 2 END) FROM feat_idx i JOIN feat f ON f.id=i.id "
-                              "WHERE i.minx BETWEEN ? AND ? AND i.miny BETWEEN ? AND ? AND i.minz<=10 AND f.layer='place' AND f.name=?",
-                              (r[4] - .08, r[4] + .08, r[3] - .08, r[3] + .08, r[0])).fetchone()
-            size[k] = 2 if hit[0] is None else hit[0]
+            hits = [nat.execute("SELECT MIN(CASE f.cls WHEN 'city' THEN 0 WHEN 'town' THEN 1 ELSE 2 END) FROM feat_idx i JOIN feat f ON f.id=i.id "
+                                "WHERE i.minx BETWEEN ? AND ? AND i.miny BETWEEN ? AND ? AND i.minz<=10 AND f.layer='place' AND f.name=?",
+                                (r[4] - .08, r[4] + .08, r[3] - .08, r[3] + .08, r[0])).fetchone()[0] for nat in nationals]
+            size[k] = min((hit for hit in hits if hit is not None), default=2)
         return size[k]
     home = near or home_area()
     rows.sort(key=lambda r: (norm(r[0]) != ql, not norm(r[0]).startswith(ql), r[5] > 2 and norm(r[0]) == ql and importance(r),
@@ -1576,45 +1567,32 @@ SOURCES_PAGE = 'documents/lastbook/sources-and-permissions.html'   # every pack'
 
 
 def has_aerial():
-    g = geo_dir()
-    return any((g / n).exists() for n in ('aerial.sqlite', 'aerial-detail.sqlite', 'aerial-coast.sqlite'))
+    return any((s.geo / n).exists() for s in installed_geo_dirs() for n in ('aerial.sqlite', 'aerial-detail.sqlite', 'aerial-coast.sqlite'))
 
 
 def _distinct(path, sql):
-    if not Path(path).exists():
+    db = map_sets.connection(lastbook_paths.DATA, path)
+    if db is None:
         return []
-    db = sqlite3.connect(ro_uri(path), uri=True)
     try:
         return [r[0] for r in db.execute(sql)]
     except sqlite3.Error:
         return []
-    finally:
-        db.close()
 
-
-_map_contents_cache = {'tok': None, 'value': None}
-
-
-def map_contents():
-    """What a pack's map really holds, decided from its own files: which pin kinds, and the box they fall in. The rest of the map is the plain base."""
-    tok = _map_token()
-    if _map_contents_cache['tok'] == tok and _map_contents_cache['value'] is not None:
-        return _map_contents_cache['value']
+def _map_contents_for(g):
     kinds, boxes = set(), []
-    g = geo_dir()
     for path in (g / 'map.sqlite', g / 'national.sqlite'):
         kinds |= set(_distinct(path, 'SELECT DISTINCT cls FROM poi'))
-        if path.exists():
-            db = sqlite3.connect(ro_uri(path), uri=True)
+        db = map_sets.connection(lastbook_paths.DATA, path)
+        if db is not None:
             try:
                 box = db.execute('SELECT MIN(lon),MIN(lat),MAX(lon),MAX(lat) FROM poi').fetchone()
                 if box and box[0] is not None:
                     boxes.append(box)
             except sqlite3.Error:
                 pass
-            finally:
-                db.close()
-    for path in (atlas_path(), g / 'water.sqlite', g / 'crops.sqlite'):
+    atlas = g.parent.parent / 'library-data/geography/resources/atlas.sqlite'
+    for path in (atlas, g / 'water.sqlite', g / 'crops.sqlite'):
         kinds |= set(_distinct(path, 'SELECT DISTINCT kind FROM resource'))
     contours = any(r for r in _distinct(g / 'terrain.sqlite', 'SELECT 1 FROM tile WHERE z>=11 LIMIT 1'))
     bounds = None
@@ -1623,15 +1601,52 @@ def map_contents():
         if bounds[2] - bounds[0] > 90:  # a map of everything: crossing the date line would show the whole world
             bounds = None
     value = {'layers': sorted(kinds), 'bounds': bounds, 'detail': bool(boxes), 'contours': contours}
-    _map_contents_cache['tok'] = tok
-    _map_contents_cache['value'] = value
     return value
 
 
+_map_contents_cache: dict = {'tok': None, 'value': None}
+
+
+def map_contents():
+    token = _map_token()
+    if _map_contents_cache['tok'] != token:
+        parts = [_map_contents_for(s.geo) for s in installed_geo_dirs()]
+        boxes = [] if any(p['detail'] and p['bounds'] is None for p in parts) else [p['bounds'] for p in parts if p['bounds']]
+        bounds = [min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes)] if boxes else None
+        _map_contents_cache['tok'] = token
+        _map_contents_cache['value'] = {'layers': sorted({k for p in parts for k in p['layers']}),
+                                       'bounds': bounds, 'detail': any(p['detail'] for p in parts),
+                                       'contours': any(p['contours'] for p in parts)}
+    return _map_contents_cache['value']
+
+
 def map_info():
-    g = geo_dir()
-    db = mapdb()
-    meta = dict(db.execute('SELECT key,value FROM meta').fetchall()) if db else {}
+    parts = [_map_info_for(s.geo) for s in installed_geo_dirs()]
+    first = parts[0]
+    datasets = []
+    for part in parts:
+        for row in part['datasets']:
+            if row not in datasets:
+                datasets.append(row)
+    return {**first, **(map_contents() if pack_info() else {}), 'datasets': datasets, 'maps': maps_public(),
+            'sets': [{'name': s.name, 'national': {k: v for k, v in _national_status(s.geo).items() if k not in ('source', 'database')}, 'meta': part['meta']}
+                     for s, part in zip(installed_geo_dirs(), parts)],
+            'aerial_details': [part['aerial_detail'] for part in parts if part['aerial_detail']],
+            'terrain_circles': [part['terrain_circle'] for part in parts if part['terrain_circle']]}
+
+
+def _map_meta(g, filename):
+    db = map_sets.connection(lastbook_paths.DATA, g / filename)
+    if db is not None:
+        try:
+            return dict(db.execute('SELECT key,value FROM meta'))
+        except sqlite3.Error:
+            pass
+    return {}
+
+
+def _map_info_for(g):
+    meta = _map_meta(g, 'map.sqlite')
     geo = []
     for rel, label, status in [
         ('geography/openstreetmap/socal-latest-free.gpkg.zip', 'Southern California streets, buildings, water and places (OpenStreetMap)', 'Shown on this map'),
@@ -1647,7 +1662,7 @@ def map_info():
     geo.append({'label': 'US place names (USGS GNIS) and Census 2025 ZIP-code and county centres', 'status': 'Used by "Find a place", together with named lakes, reservoirs and dams', 'path': 'geography/geographic-names/'})
     if (g / 'water.sqlite').exists():
         try:
-            w = dict(sqlite3.connect(ro_uri(g / 'water.sqlite'), uri=True).execute('SELECT key,value FROM meta').fetchall())
+            w = _map_meta(g, 'water.sqlite')
             nid = json.loads(w.get('nid', '{}'))
             states = [k[4:] for k in w if k.startswith('nhd:')]
             if nid:
@@ -1660,14 +1675,14 @@ def map_info():
         geo.append({'label': 'Elevation: shaded relief, contour lines, spot heights and 3D (USGS 3DEP, 30 m)', 'status': 'Whole US and territories'})
     if (g / 'crops.sqlite').exists():
         try:
-            c = json.loads(dict(sqlite3.connect(ro_uri(g / 'crops.sqlite'), uri=True).execute('SELECT key,value FROM meta').fetchall()).get('built', '{}'))
+            c = json.loads(_map_meta(g, 'crops.sqlite').get('built', '{}'))
             geo.append({'label': f"Orchards, vineyards & berry fields (USDA Cropland Data Layer {c.get('year', '')})",
                         'status': f"{c.get('cells', 0):,} mapped blocks in {c.get('states', 0)} states (lower 48)"})
         except (sqlite3.Error, ValueError):
             pass
     if (g / 'buildings.sqlite').exists():
         try:
-            m = dict(sqlite3.connect(ro_uri(g / 'buildings.sqlite'), uri=True).execute('SELECT key,value FROM meta').fetchall())
+            m = _map_meta(g, 'buildings.sqlite')
             n, h = m.get('buildings'), m.get('osm_heights')
             geo.append({'label': 'Building outlines for the whole US, plus heights for 3D (Microsoft Global ML Building Footprints, 2026 release, ODbL; OpenStreetMap is used where its outlines are complete)',
                         'status': (f"{int(n):,} buildings, shown from street level zoom" + (f" · {int(h):,} OpenStreetMap buildings with measured heights in 3D" if h else '')) if n else 'Converting'})
@@ -1676,7 +1691,7 @@ def map_info():
     detail = None
     if (g / 'aerial-detail.sqlite').exists():
         try:
-            m = dict(sqlite3.connect(ro_uri(g / 'aerial-detail.sqlite'), uri=True).execute('SELECT key,value FROM meta').fetchall())
+            m = _map_meta(g, 'aerial-detail.sqlite')
             detail = [float(v) for v in m['bbox'].split(',')] if m.get('bbox') else None
             geo.append({'label': 'Full-detail aerial photos, 30-60 cm (USGS NAIP Plus: USDA NAIP and high-resolution orthoimagery)',
                         'status': m.get('area', '') + ('' if m.get('built') else ' · downloading')})
@@ -1685,7 +1700,7 @@ def map_info():
     rev = None
     if (g / 'aerial-coast.sqlite').exists():
         try:
-            m = dict(sqlite3.connect(ro_uri(g / 'aerial-coast.sqlite'), uri=True).execute('SELECT key,value FROM meta').fetchall())
+            m = _map_meta(g, 'aerial-coast.sqlite')
             # zoom 17+ photo URLs carry this, so browsers (which keep photo tiles a week) fetch a rebuilt layer afresh
             rev = (m.get('rev') or '') + ('' if m.get('built') else '.building')
             geo.append({'label': 'Sharpest aerial photos, 25 cm, 2024-25 (NOAA coastal mapping, public domain)',
@@ -1695,7 +1710,7 @@ def map_info():
     tdetail = None
     if (g / 'terrain-detail.sqlite').exists():
         try:
-            m = dict(sqlite3.connect(ro_uri(g / 'terrain-detail.sqlite'), uri=True).execute('SELECT key,value FROM meta').fetchall())
+            m = _map_meta(g, 'terrain-detail.sqlite')
             tdetail = [float(v) for v in m['circle'].split(',')] if m.get('circle') else None
             geo.append({'label': 'Detailed elevation from 1 m lidar: relief, 5 ft contours, exact heights (USGS 3DEP)',
                         'status': m.get('area', '') + ('' if m.get('built') else ' · building')})
@@ -1707,13 +1722,12 @@ def map_info():
     extra = {'aerial': has_aerial()}
     if pack:
         extra.update(map_contents())
-        geo = pack_datasets(extra)
+        geo = pack_datasets(extra, g)
     return {**extra, 'meta': meta, 'datasets': geo, 'national': {k: v for k, v in national_status().items() if k not in ('source', 'database')}, 'version': data_version(), 'aerial_detail': detail, 'aerial_rev': rev, 'terrain_circle': tdetail}
 
 
-def pack_datasets(have):
-    """The panel beside a pack's map says only what this pack's map files hold."""
-    g = geo_dir()
+def pack_datasets(have, g):
+    """The panel beside a pack's map says only what its installed map files hold."""
     area = 'the area this map details' if have['bounds'] else 'the whole US'
     out = [{'label': 'Main roads, towns and water for the whole US (OpenStreetMap, USGS)', 'status': 'Shown at every zoom level'}]
     if have['detail']:

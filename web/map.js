@@ -124,7 +124,7 @@ const MapView = (() => {
       <div class="mapelev" id="melev" hidden></div><div class="mapscale" id="mscale"></div><div class="mapattr">© OpenStreetMap contributors · Microsoft buildings · USGS · USDA · NOAA · USACE · CDFW · CalGEM · Natural Earth</div>
     </div>
     <div class="maptools">
-      <section class="panel"><h2>Map</h2><p class="small muted" style="margin:0 0 8px">Which map to show. Only one is active at a time; the map redraws from the one you pick.</p><div class="list small" id="maplist" style="padding:0"><li class="muted">Loading…</li></div>${CAN_MANAGE_MAPS ? '<div class="small muted" style="margin:10px 0 4px">Add a map you built yourself (a .zip; docs/MAPS.md):</div><div style="display:flex;gap:6px"><input id="mapfile" type="text" placeholder="path to a map .zip" style="flex:1;min-width:0"><button class="btn plain" id="mapadd">Add</button></div><div id="mapaddmsg" class="small muted" style="margin-top:4px"></div>' : ''}</section>
+      <section class="panel"><h2>Map</h2><p class="small muted" style="margin:0 0 8px">All installed maps are drawn together. Detail continues across their borders.</p><div class="list small" id="maplist" style="padding:0"><li class="muted">Loading…</li></div>${CAN_MANAGE_MAPS ? '<div class="small muted" style="margin:10px 0 4px">Add a map you built yourself (a .zip; docs/MAPS.md):</div><div style="display:flex;gap:6px"><input id="mapfile" type="text" placeholder="path to a map .zip" style="flex:1;min-width:0"><button class="btn plain" id="mapadd">Add</button></div><div id="mapaddmsg" class="small muted" style="margin-top:4px"></div>' : ''}</section>
       <section class="panel"><h2>Nearest to the map center</h2><p class="small muted" style="margin:0 0 4px">For the layers you have on. Straight-line distance, not by road.</p><div class="nearres" id="near" aria-live="polite"></div></section>
       <section class="panel"><h2>Your area</h2><p class="small muted" style="margin:0 0 8px">The home button returns here. Saved on this device only.</p><button class="btn plain" id="sethome">Make the map center my area</button>${navigator.geolocation && isSecureContext ? ' <button class="btn plain" id="gps">Use my location</button>' : ''}</section>
       <section class="panel"><h2>What this map covers</h2><ul class="list small" id="mdata"><li class="muted">Loading…</li></ul></section>
@@ -196,8 +196,7 @@ const MapView = (() => {
         if (st !== view || net !== request) return;
         if (st.ver === undefined) { describe(info); coverage(); draw(); nearby(); loadPins(); return }  // recover missing details after a switch
         st.national = info.national; coverage();
-        if (info.aerial_rev !== st.aerialRev) { st.aerialRev = info.aerial_rev; st.aerialDetail = info.aerial_detail; for (const v of st.aerial?.values() || []) v.close?.(); st.aerial = new Map(); st.aerialPending = 0; draw() }  // new sharp photos: new URLs
-        if ((info.version || '') !== st.ver) { renew(info.version || ''); st.pinBox = null; draw(); loadPins() } } catch { }
+        if ((info.version || '') !== st.ver) { refreshMaps(view) } } catch { }
     }, 60000);
     mapPicker();
     $('mapadd')?.addEventListener('click', async () => {
@@ -206,15 +205,15 @@ const MapView = (() => {
       if (msg) msg.textContent = 'Adding…';
       try { const d = await fetch('/api/maps', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ file }) }).then(r => r.json());
         if (d.error) throw new Error(d.error);
-        if (msg) msg.textContent = 'Added.'; if ($('mapfile')) $('mapfile').value = ''; mapPicker(); }
+        if (msg) msg.textContent = 'Added.'; if ($('mapfile')) $('mapfile').value = ''; refreshMaps(view); }
       catch (e) { if (msg) msg.textContent = e.message; }
     });
     if (!openWhole) { draw(); settle() }
   }
   // What this map really holds, when the server says (an older one sends none of this, and everything stays offered).
   function describe(info) {
-    st.national = info.national; st.ver = info.version || ''; st.aerialDetail = info.aerial_detail;
-    st.aerialRev = info.aerial_rev; st.terrainCircle = info.terrain_circle; st.bounds = info.bounds;
+    st.national = info.national; st.ver = info.version || ''; st.aerialDetails = info.aerial_details || (info.aerial_detail ? [info.aerial_detail] : []);
+    st.aerialRev = info.aerial_rev; st.terrainCircles = info.terrain_circles || (info.terrain_circle ? [info.terrain_circle] : []); st.bounds = info.bounds;
     st.noAerial = info.aerial === false;
     $('map-photo').hidden = st.noAerial;
     if (st.noAerial && st.style.aerial) {
@@ -287,46 +286,32 @@ const MapView = (() => {
     el.innerHTML = parts.map(escH).join('<br>'); el.hidden = !parts.length;
   }
 
-  // The maps in the library: one is active and the person switches between them (/api/maps). Switching changes the
-  // server's data version, so the map redraws from the new map's tiles and bounds (describe sets st.bounds).
+  // Installed maps are drawn together. Installation and removal still use the setup flows.
   async function mapPicker() {
     const box = $('maplist'), view = st; if (!box) return;
-    let d; try { d = await get('/api/maps').then(r => r.json()) } catch { if (st === view && !view.switching) box.innerHTML = '<li class="muted">Map list unavailable.</li>'; return }
-    if (st !== view || view.switching) return;
+    let d; try { d = await get('/api/maps').then(r => r.json()) } catch { if (st === view) box.innerHTML = '<li class="muted">Map list unavailable.</li>'; return }
+    if (st !== view) return;
     const maps = d.maps || [];
-    if (!maps.length) { box.innerHTML = '<li class="muted">No map installed yet.</li>'; return }
-    box.innerHTML = maps.map(m => `<li class="row" style="display:block"><label style="display:flex;gap:8px;align-items:center"><input type="radio" name="mapact" value="${escH(m.name)}"${m.name === d.active ? ' checked' : ''}${CAN_MANAGE_MAPS ? '' : ' disabled'}><span>${escH(m.label || m.name)}${m.name === d.active ? ' <span class="muted">· showing</span>' : ''}</span></label></li>`).join('');
-    const radios = box.querySelectorAll('input[name=mapact]');
-    for (const radio of radios) radio.onchange = () => {
-      for (const button of radios) button.disabled = true;
-      switchMap(view, radio.value);
-    };
+    box.innerHTML = maps.length ? `<li class="row">Detailed maps: ${maps.map(m => escH(m.label || m.name)).join(', ')}</li>` : '<li class="muted">Base map only.</li>';
   }
 
-  async function switchMap(view, name) {
+  async function refreshMaps(view) {
     if (st !== view || view.switching) return;
     view.switching = true;
     net.abort(); net = new AbortController();
     try {
-      const response = await fetch('/api/maps', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ active: name }) });
-      if (!response.ok) throw Error((await response.json()).error || 'Couldn’t switch maps.');
-      if (st !== view) return;
-      resetMapTiles();
-      view.ver = undefined;   // wait for the activated map's version before issuing its first tile requests
-      const info = await get('/api/map/info').then(r => { if (!r.ok) throw Error('Couldn’t load the selected map’s details.'); return r.json() });
+      resetMapTiles(); view.ver = undefined;
+      const info = await get('/api/map/info').then(r => { if (!r.ok) throw Error('Could not load map details.'); return r.json() });
       if (st === view) describe(info);
     } catch (e) {
-      if (st === view) { toastMap(e.message); if (view.ver === undefined) $('mdata').textContent = 'Map details unavailable.' }
+      if (st === view) { view.ver = ''; toastMap(e.message) }
     } finally {
-      if (st === view) {
-        view.switching = false;
-        mapPicker(); coverage(); draw(); nearby(); loadPins();
-      }
+      if (st === view) { view.switching = false; mapPicker(); coverage(); draw(); nearby(); loadPins() }
     }
   }
 
   function resetMapTiles() {
-    // Both maps can contain the same coordinates. Discard cached tiles and their pending callbacks on a map switch.
+    // Discard tiles and pending callbacks when installed coverage changes.
     st.tiles = new Map(); st.pending = new Set(); st.gen++;
     for (const cache of [st.crops, st.aerial]) for (const bitmap of cache?.values() || []) bitmap?.close?.();
     st.crops = null; st.aerial = new Map(); st.aerialPending = 0;
@@ -653,9 +638,10 @@ const MapView = (() => {
   // zoom 4-12 nationwide (30 m), zoom 13-17 from 1 m lidar inside the detail area (/api/map/info terrain_detail = [w, s, e, n]).
   const TZ0 = 4, TZN = 12, TZD = 17;
   const tzMax = (lat, lon) => {  // lidar zooms only inside the built circle (/api/map/info terrain_circle = [lat, lon, km])
-    const c = st.terrainCircle; if (!c) return TZN;
-    const dy = (lat - c[0]) * 111.32, dx = (lon - c[1]) * 111.32 * Math.cos(c[0] * Math.PI / 180);
-    return Math.hypot(dx, dy) <= c[2] ? TZD : TZN;
+    return (st.terrainCircles || []).some(c => {
+      const dy = (lat - c[0]) * 111.32, dx = (lon - c[1]) * 111.32 * Math.cos(c[0] * Math.PI / 180);
+      return Math.hypot(dx, dy) <= c[2];
+    }) ? TZD : TZN;
   };
   function demTile(z, x, y) {
     const k = tileKey(z, x, y); let t = st.dem.get(k);
@@ -802,7 +788,7 @@ const MapView = (() => {
   function aerialLayer(g, V) {
     st.aerial = st.aerial || new Map(); st.aerialPending = st.aerialPending || 0;
     // zoom 17-19 photos exist only in the full-detail areas (/api/map/info aerial_detail = [w, s, e, n])
-    const b = st.aerialDetail, detail = b && st.lon >= b[0] && st.lon <= b[2] && st.lat >= b[1] && st.lat <= b[3];
+    const detail = (st.aerialDetails || []).some(b => st.lon >= b[0] && st.lon <= b[2] && st.lat >= b[1] && st.lat <= b[3]);
     // one zoom finer on high-density screens, so a photo pixel is about one screen pixel instead of two
     const tz = Math.max(0, Math.min(detail ? 19 : 16, Math.floor(st.z + Math.log2(Math.min(2, devicePixelRatio || 1)) + 0.01))), ts = 256 * 2 ** (st.z - tz), cx = lon2x(st.lon, tz), cy = lat2y(st.lat, tz), w = V.w, h = V.h;
     const x0 = Math.floor(cx - w / 2 / ts), x1 = Math.floor(cx + w / 2 / ts), y0 = Math.max(0, Math.floor(cy - h / 2 / ts)), y1 = Math.min(2 ** tz - 1, Math.floor(cy + h / 2 / ts));
