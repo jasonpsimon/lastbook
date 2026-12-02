@@ -213,23 +213,184 @@ class MapSetsTest(unittest.TestCase):
             with self.assertRaises(sqlite3.ProgrammingError):
                 db.execute('SELECT 1')
 
-    def test_shared_base_rows_are_not_queried_from_later_sets(self):
+    def test_independent_low_zoom_bases_survive_colliding_ids(self):
         import server
-        from engine import map_sets
         from unittest import mock
-        # A row differing across sets proves low-zoom filtering, not just dedupe.
         from array import array
-        for name, id_ in [('alpha', 1), ('beta', 2)]:
+        for name, label, lon in [('alpha', 'US base', -94.61), ('beta', 'Thailand base', 100.5)]:
             path = self.lib / 'derived/geo/maps' / name / 'derived/geo/national.sqlite'
             with sqlite3.connect(path) as db:
                 db.executescript('CREATE TABLE feat(id INTEGER PRIMARY KEY,layer,cls,name,minz,geom); '
                                  'CREATE VIRTUAL TABLE feat_idx USING rtree(id,minx,maxx,miny,maxy,minz,maxz);')
-                db.execute('INSERT INTO feat VALUES (?,?,?,?,?,?)',
-                           (id_, 'road', 'primary', str(id_), 8, array('i', [1,1,-94610000,39100000]).tobytes()))
-                db.execute('INSERT INTO feat_idx VALUES (?,?,?,?,?,?,?)', (id_, -94.61,-94.61,39.1,39.1,8,18))
+                for id_, title, x in [(1, label, lon), (2, 'shared base', 0)]:
+                    db.execute('INSERT INTO feat VALUES (?,?,?,?,?,?)',
+                               (id_, 'road', 'primary', title, 8, array('i', [1,1,round(x*1e6),13000000]).tobytes()))
+                    db.execute('INSERT INTO feat_idx VALUES (?,?,?,?,?,?,?)', (id_, x,x,13,13,8,18))
+        with mock.patch.object(server.lastbook_paths, 'DATA', self.lib), mock.patch.object(server, 'tile_bounds', return_value=(-180,-85,180,85)):
+            rows = server.vector_rows(8,0,0)
+            self.assertEqual({r[4] for r in rows}, {'US base', 'Thailand base', 'shared base'})
+            self.assertEqual(len(rows), 3)
+
+    def test_worker_queries_release_sqlite_handles_before_removal(self):
+        from engine import map_sets
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest import mock
+        import shutil
+        path = self.database('alpha')
+        handles = []
+        class Tracked(sqlite3.Connection):
+            closed = False
+            def close(self):
+                self.closed = True
+                super().close()
+        connect = sqlite3.connect
+        def track(*args, **kwargs):
+            db = connect(*args, **kwargs, factory=Tracked)
+            handles.append(db)
+            return db
+        def query():
+            db = map_sets.connection(self.lib, path)
+            cursor = db.execute('SELECT * FROM item')
+            cursor.fetchone()  # even an incompletely consumed result must hold no file lock
+            return db
+        with mock.patch.object(map_sets.sqlite3, 'connect', side_effect=track):
+            with ThreadPoolExecutor(1) as pool:
+                db = pool.submit(query).result()
+                self.assertTrue(handles)
+                self.assertTrue(all(h.closed for h in handles), 'idle worker still holds SQLite files')
+                with map_sets.releasing(self.lib):
+                    with self.assertRaises(sqlite3.ProgrammingError):
+                        db.execute('SELECT 1')
+                    # Model Windows: rmtree is allowed only after ALL worker handles closed.
+                    self.assertTrue(all(h.closed for h in handles))
+                    shutil.rmtree(path.parents[2])
+                self.registry({'beta': {}})
+                self.assertIsNone(pool.submit(map_sets.connection, self.lib, path).result())
+        self.assertFalse(path.exists())
+
+    def test_poi_content_dedupes_overlap_without_colliding_rowids(self):
+        import server
+        from unittest import mock
+        for name, rows in [('alpha', [(1, 'shared', -94.6), (2, 'US clinic', -94.5)]),
+                           ('beta', [(1, 'Thailand clinic', 100.5), (3, 'shared', -94.6)])]:
+            with sqlite3.connect(self.lib / 'derived/geo/maps' / name / 'derived/geo/national.sqlite') as db:
+                db.execute('CREATE TABLE poi(id INTEGER PRIMARY KEY,cls,name,lon,lat)')
+                db.executemany('INSERT INTO poi VALUES (?, ?, ?, ?, ?)',
+                               [(id_, 'hospital', title, lon, 13) for id_, title, lon in rows])
         with mock.patch.object(server.lastbook_paths, 'DATA', self.lib):
-            rows = server.vector_rows(13,1943,3127)
-            self.assertEqual([r[1] for r in rows], [1])
+            args = (-100, 12, 110, 14)
+            self.assertEqual({r[1] for r in server._service_rows(*args, ['hospital'])},
+                             {'shared', 'US clinic', 'Thailand clinic'})
+            self.assertEqual(server.pins(*args, 14, ['hospital'])['sites'], 3)
+            self.assertEqual(server.members(*args, ['hospital'], 13, 0)['total'], 3)
+
+    def test_resource_grouping_distinguishes_local_and_source_ids(self):
+        import server
+        from unittest import mock
+        atlas = self.lib / 'derived/geo/maps/alpha/library-data/geography/resources/atlas.sqlite'
+        atlas.parent.mkdir(parents=True)
+        with sqlite3.connect(atlas) as db:
+            db.executescript('CREATE TABLE resource(id INTEGER PRIMARY KEY,kind,name,lat,lon,detail,source,source_id); '
+                             'CREATE VIRTUAL TABLE spatial USING rtree(id,minx,maxx,miny,maxy);')
+            for id_, source_id in [(1, None), (2, 1)]:
+                db.execute('INSERT INTO resource VALUES (?,?,?,?,?,?,?,?)',
+                           (id_, 'mineral', str(id_), 39, -95, '{}', 'survey', source_id))
+                db.execute('INSERT INTO spatial VALUES (?,?,?,?,?)', (id_, -95, -95, 39, 39))
+        with mock.patch.object(server.lastbook_paths, 'DATA', self.lib):
+            self.assertEqual(len(server._resource_rows(-96, 38, -94, 40, ['mineral'])), 2)
+
+    def test_viewport_queries_and_merged_rows_are_bounded(self):
+        import server
+        from engine import map_sets
+        from unittest import mock
+        for name in ('alpha', 'beta'):
+            unit = self.lib / 'derived/geo/maps' / name
+            with sqlite3.connect(unit / 'derived/geo/national.sqlite') as db:
+                db.execute('CREATE TABLE poi(id INTEGER PRIMARY KEY,cls,name,lon,lat)')
+                db.executemany('INSERT INTO poi VALUES (?,?,?,?,?)',
+                               [(i, 'hospital', f'{name}-{i}', -95 + i*.0001, 39) for i in range(2105)])
+            atlas = unit / 'library-data/geography/resources/atlas.sqlite'
+            atlas.parent.mkdir(parents=True)
+            with sqlite3.connect(atlas) as db:
+                db.executescript('CREATE TABLE resource(id INTEGER PRIMARY KEY,kind,name,lat,lon,detail,source,source_id); '
+                                 'CREATE VIRTUAL TABLE spatial USING rtree(id,minx,maxx,miny,maxy);')
+                db.executemany('INSERT INTO resource VALUES (?,?,?,?,?,?,?,?)',
+                               [(i, 'mineral', str(i), 39, -95+i*.0001, '{}', name, str(i)) for i in range(2105)])
+                db.executemany('INSERT INTO spatial VALUES (?,?,?,?,?)',
+                               [(i, -95+i*.0001, -95+i*.0001, 39, 39) for i in range(2105)])
+        with mock.patch.object(server.lastbook_paths, 'DATA', self.lib):
+            args = (-96, 38, -94, 40)
+            self.assertEqual(len(server._service_rows(*args, ['hospital'])), 2000)
+            with mock.patch.object(map_sets._ReadOnly, 'execute', autospec=True, side_effect=map_sets._ReadOnly.execute) as query:
+                self.assertEqual(len(server._service_rows(*args, ['hospital'])), 2000)
+                self.assertEqual(len(server._resource_rows(*args, ['mineral'])), 2000)
+            selects = [call.args[1] for call in query.call_args_list if ' WHERE ' in call.args[1]]
+            self.assertGreaterEqual(len(selects), 2)
+            for sql in selects:
+                self.assertIn('GROUP BY', sql)
+                self.assertIn('LIMIT 2000', sql)
+            self.assertTrue(server.members(*args, ['hospital', 'mineral'], 39, -95)['capped'])
+            self.assertTrue(server.pins(*args, 8, ['hospital', 'mineral'])['truncated'])
+            self.assertTrue(server.resource_view(*args, 8, ['mineral'])['truncated'])
+
+    def test_combined_distant_bounds_do_not_frame_most_of_the_world(self):
+        import server
+        from unittest import mock
+        for name, lon in [('alpha', -104), ('beta', 100)]:
+            with sqlite3.connect(self.lib / 'derived/geo/maps' / name / 'derived/geo/national.sqlite') as db:
+                db.execute('CREATE TABLE poi(cls,name,lon,lat)')
+                db.execute('INSERT INTO poi VALUES (?,?,?,?)', ('hospital', name, lon, 13))
+        with mock.patch.object(server.lastbook_paths, 'DATA', self.lib):
+            self.assertIsNone(server.map_contents()['bounds'])
+            self.assertTrue(server.map_contents()['detail'])
+            self.registry({'alpha': {}})
+            self.assertEqual(server.map_contents()['bounds'], [-104, 13, -104, 13])
+
+    def test_raster_boxes_are_cached_and_file_changes_invalidate(self):
+        from engine import map_sets
+        from unittest import mock
+        self.database('alpha')
+        self.database('beta')
+        for name in ('alpha', 'beta'):
+            with sqlite3.connect(self.lib / 'derived/geo/maps' / name / 'derived/geo/national.sqlite') as db:
+                db.execute('INSERT INTO tile VALUES (0,0,0,?)', (name.encode(),))
+        map_sets.installed_geo_dirs(self.lib)
+        reads = []
+        read_text = Path.read_text
+        def read(path, *args, **kwargs):
+            if path.name == 'map-set.json':
+                reads.append(path)
+            return read_text(path, *args, **kwargs)
+        with mock.patch.object(Path, 'read_text', autospec=True, side_effect=read):
+            self.assertEqual(map_sets.first_tile(self.lib, 'national.sqlite', 0, 0, 0), b'alpha')
+            count = len(reads)
+            self.assertGreater(count, 0)
+            for _ in range(3):
+                self.assertEqual(map_sets.first_tile(self.lib, 'national.sqlite', 0, 0, 0), b'alpha')
+            self.assertEqual(len(reads), count, 'map-set.json reread for each raster tile')
+            path = self.lib / 'derived/geo/maps/beta/map-set.json'
+            path.write_text('{"name":"beta","box":[-1,-1,1,1]}', encoding='utf-8')
+            self.assertEqual(map_sets.first_tile(self.lib, 'national.sqlite', 0, 0, 0), b'beta')
+            self.assertEqual(len(reads), count + 1)
+
+    def test_corrupt_registry_degrades_repeatedly_without_stale_units(self):
+        import server
+        from engine import map_sets
+        from unittest import mock
+        path = self.database('alpha')
+        old = map_sets.connection(self.lib, path)
+        for raw in ('{broken', '{"maps": {"../bad": {}}}'):
+            (self.lib / install.REGISTRY).write_text(raw, encoding='utf-8')
+            with mock.patch.object(server.lastbook_paths, 'DATA', self.lib):
+                for _ in range(2):
+                    self.assertEqual([s.unit for s in map_sets.installed_geo_dirs(self.lib)], [self.lib])
+                    self.assertEqual(server.maps_public(), [])
+                    self.assertIsInstance(server.map_info(), dict)
+            self.assertEqual((self.lib / install.REGISTRY).read_text(encoding='utf-8'), raw)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            old.execute('SELECT 1')
+        self.registry({'alpha': {}, 'beta': {}})
+        self.assertIn('alpha', [s.name for s in map_sets.installed_geo_dirs(self.lib)])
 
     def test_map_ui_describes_union_without_active_map_radios(self):
         text = (Path(__file__).resolve().parents[2] / 'web/map.js').read_text(encoding='utf-8')

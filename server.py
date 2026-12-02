@@ -880,7 +880,7 @@ def data_version():
 
 
 def vector_rows(z, x, y):
-    """Rows actually drawn, unioned by global id within each source. Base rows are read only once."""
+    """Union complete feature content. Independently built sets can reuse ids and have different bases."""
     lon0, lat0, lon1, lat1 = tile_bounds(z, x, y)
     pad = (lon1 - lon0) * .04
     args = (lon0 - pad, lon1 + pad, lat0 - pad, lat1 + pad, z)
@@ -896,8 +896,7 @@ def vector_rows(z, x, y):
             if all(i * 100000 + j in cells for i in range(int((lon0 + 180) / c), int((lon1 + 180) / c) + 1)
                    for j in range(int((lat0 + 90) / c), int((lat1 + 90) / c) + 1)):
                 continue
-        found = map_sets.union_rows(dbs, sql + ' ORDER BY f.id', args,
-                                    later_sql=sql + ' AND i.minz>8 ORDER BY f.id' if filename == 'national.sqlite' else None)
+        found = map_sets.union_rows(dbs, sql + ' ORDER BY f.id', args, key=lambda row: row[1:])
         rows.extend((filename, *r) for r in found)
     return rows
 
@@ -1098,7 +1097,7 @@ def resource_dbs(kinds):
 
 
 def _resource_rows(west, south, east, north, kinds):
-    """Deduplicate source records before clustering, ranking or limiting."""
+    """Bound each SQL result and the merged records to 2000 before clustering or ranking."""
     out, seen = [], set()
     if not kinds:
         return out
@@ -1109,12 +1108,16 @@ def _resource_rows(west, south, east, north, kinds):
         sql = ('SELECT r.id,r.kind,r.name,r.lat,r.lon,r.detail,r.source,r.source_id '
                'FROM spatial s CROSS JOIN resource r ON r.id=s.id '
                'WHERE s.minx>=? AND s.maxx<=? AND s.miny>=? AND s.maxy<=? '
-               'AND r.kind IN (%s)' % ','.join('?' * len(kinds)))
+               'AND r.kind IN (%s) '
+               "GROUP BY r.source,r.source_id,CASE WHEN r.source_id IS NULL OR r.source_id='' THEN r.id END "
+               'ORDER BY r.id LIMIT 2000' % ','.join('?' * len(kinds)))
         for row in db.execute(sql, (west, east, south, north, *kinds)):
-            key = (row[6], row[7]) if row[7] not in (None, '') else (path.name, row[0])
+            key = (row[6], row[7]) if row[7] not in (None, '') else row[1:]
             if key not in seen:
                 seen.add(key)
                 out.append(row)
+                if len(out) == 2000:
+                    return out
     return out
 
 
@@ -1164,7 +1167,7 @@ def resource_view(west, south, east, north, zoom, kinds):
                'name': name if sites == 1 else f'{sites:,} locations', 'label': HELP[k],
                'detail': json.loads(detail) if sites == 1 else {}, 'source': source}
               for k, n, lat, lon, x0, x1, y0, y1, name, detail, source, sites in rows[:2000]]
-    return {'points': points, 'records': sum(p['record_count'] for p in points), 'truncated': len(rows) > 2000}
+    return {'points': points, 'records': sum(p['record_count'] for p in points), 'truncated': sum(r[1] for r in rows) >= 2000}
 
 
 CLUSTER_PX = 46
@@ -1217,22 +1220,24 @@ def _poi_sources(west, south, east, north):
 
 
 def _service_rows(west, south, east, north, kinds):
-    """Union POIs by global id before counting or limiting. Old fixtures without ids use rowid."""
+    """Union POIs by class, name and rounded position, not builder-local rowids."""
     if not kinds:
         return []
     q = ','.join('?' * len(kinds))
     out, seen = [], set()
-    local = mapdb()
     for db, dedupe in _poi_sources(west, south, east, north):
-        # rowid aliases the global INTEGER PRIMARY KEY in published national databases.
+        # US state builds share ids, but independently built country sets need not.
         sql = (f'SELECT rowid,cls,name,lon,lat FROM poi WHERE cls IN ({q}) '
                f'AND lon BETWEEN ? AND ? AND lat BETWEEN ? AND ?'
-               f'{" AND socal(cls,lon,lat)=0" if dedupe else ""}')
+               f'{" AND socal(cls,lon,lat)=0" if dedupe else ""} '
+               'GROUP BY cls,name,ROUND(lon,5),ROUND(lat,5) ORDER BY rowid LIMIT 2000')
         for id_, cls, name, lon, lat in db.execute(sql, (*kinds, west, east, south, north)):
-            key = ('local' if db is local else 'national', id_)
+            key = (cls, name, round(lon, 5), round(lat, 5))
             if key not in seen:
                 seen.add(key)
                 out.append((cls, name, lon, lat))
+                if len(out) == 2000:
+                    return out
     return out
 
 
@@ -1268,9 +1273,11 @@ def _pins(west, south, east, north, cx, cy, kinds, version):
         c['kinds'][kind] = c['kinds'].get(kind, 0) + sites
         b = c['bbox']; c['bbox'] = [min(b[0], x0), min(b[1], y0), max(b[2], x1), max(b[3], y1)]
 
-    for k, name, lo, la in _service_rows(west, south, east, north, services):
+    service_rows = _service_rows(west, south, east, north, services)
+    resource_groups = _resource_groups(west, south, east, north, resources, cx, cy)
+    for k, name, lo, la in service_rows:
         add(k, 1, 1, la, lo, lo, lo, la, la, name or '', {}, '')
-    for k, n, la, lo, x0, x1, y0, y1, name, detail, source, sites in _resource_groups(west, south, east, north, resources, cx, cy):
+    for k, n, la, lo, x0, x1, y0, y1, name, detail, source, sites in resource_groups:
         add(k, n, sites, la, lo, x0, x1, y0, y1, name or '', json.loads(detail or '{}') if sites == 1 else {}, source or '')
     out = []
     for c in cells.values():
@@ -1287,7 +1294,8 @@ def _pins(west, south, east, north, cx, cy, kinds, version):
         out.append(c)
     out.sort(key=lambda c: -c['count'])
     total = sum(c['count'] for c in out)
-    return {'points': out[:2500], 'sites': total, 'truncated': len(out) > 2500, 'cell': [cx, cy]}
+    capped = len(service_rows) >= 2000 or sum(r[1] for r in resource_groups) >= 2000
+    return {'points': out[:2500], 'sites': total, 'truncated': capped or len(out) > 2500, 'cell': [cx, cy]}
 
 
 def dedupe_named(rows):
@@ -1613,6 +1621,8 @@ def map_contents():
         parts = [_map_contents_for(s.geo) for s in installed_geo_dirs()]
         boxes = [] if any(p['detail'] and p['bounds'] is None for p in parts) else [p['bounds'] for p in parts if p['bounds']]
         bounds = [min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes)] if boxes else None
+        if bounds and bounds[2] - bounds[0] > 90:
+            bounds = None
         _map_contents_cache['tok'] = token
         _map_contents_cache['value'] = {'layers': sorted({k for p in parts for k in p['layers']}),
                                        'bounds': bounds, 'detail': any(p['detail'] for p in parts),
