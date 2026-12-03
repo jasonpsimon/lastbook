@@ -1654,5 +1654,147 @@ class MapSetsTest(unittest.TestCase):
         self.assertEqual(pending.result(timeout=5), ('alpha',))
 
 
+class MemberPerformanceTest(unittest.TestCase):
+    def service_representatives(self, rows):
+        import server
+        from contextlib import closing
+        class Connection(sqlite3.Connection):
+            pass  # production connections also retain the map_math capability
+        with closing(sqlite3.connect(':memory:', factory=Connection)) as db:
+            db.execute('CREATE TABLE poi(cls,name,lon,lat)')
+            db.executemany('INSERT INTO poi VALUES (?,?,?,?)', rows)
+            return server._member_services([(db, 'FROM poi', ())], (0, 0), limit=len(rows))
+
+    def test_member_representatives_match_linear_scan(self):
+        import math
+        import random
+        import server
+        from contextlib import closing
+        rng = random.Random(101027613)
+        cases = []
+        # Strict boundaries, including the adjacent representable floats, on
+        # both axes and either side of zero. Anonymous rows never collapse.
+        for threshold, axis in ((.0007, 3), (.0009, 2)):
+            for sign in (-1, 1):
+                for distance in (math.nextafter(threshold, 0), threshold,
+                                 math.nextafter(threshold, math.inf)):
+                    first = ['hospital', 'Clinic', 0., 0.]
+                    second = first.copy()
+                    second[axis] = sign * distance
+                    cases.append([tuple(first), tuple(second)])
+        for _ in range(16):
+            rows = []
+            for i in range(450):
+                name = rng.choice(('Clinic', 'CLINIC', 'clinic', 'Other', '', None))
+                y, x = rng.choice(((-39., -95.), (0., 0.), (39., 95.)))
+                rows.append((rng.choice(('hospital', 'pharmacy')), name,
+                             x + rng.randrange(-30, 31)*.0003,
+                             y + rng.randrange(-30, 31)*.0002))
+            rng.shuffle(rows)
+            cases.append(rows)
+        # Greedy chains are not transitive. A skipped point must not suppress
+        # a later point, even across class or case-variant name boundaries.
+        cases.append([('hospital', 'Clinic', 0., i*.0004) for i in range(12)] +
+                     [('pharmacy', 'clinic', .0001, i*.0004) for i in range(12)] +
+                     [('hospital', name, 0., 0.) for name in ('', '', None, None)])
+        # Values around bucket edges, not just around the distance threshold.
+        # Include tiny negative coordinates where rounded division can put a
+        # true neighbour two buckets away from floor(value / threshold).
+        for threshold, axis in ((.0007, 3), (.0009, 2)):
+            for k in (-100000, -100, -2, -1, 0, 1, 2, 100, 100000):
+                edge = k * threshold
+                for value in (math.nextafter(edge, -math.inf), edge,
+                              math.nextafter(edge, math.inf)):
+                    rows = []
+                    for offset in (0., threshold, -threshold,
+                                   math.nextafter(threshold, 0),
+                                   math.nextafter(-threshold, 0)):
+                        row = ['hospital', 'Clinic', 0., 0.]
+                        row[axis] = value + offset
+                        rows.append(tuple(row))
+                    cases.append(rows)
+            a = ['hospital', 'Clinic', 0., 0.]
+            b = a.copy()
+            a[axis] = -math.ulp(threshold)/4
+            b[axis] = math.nextafter(threshold, 0)
+            cases.append([tuple(a), tuple(b)])
+        for index, rows in enumerate(cases):
+            with self.subTest(case=index), closing(sqlite3.connect(':memory:')) as db:
+                db.execute('CREATE TABLE poi(cls,name,lon,lat)')
+                db.executemany('INSERT INTO poi VALUES (?,?,?,?)', rows)
+                db.create_function('service_name', 1, lambda n: (n or '').lower())
+                group, positions, expected = None, [], []
+                for cls, name, x, y in db.execute(
+                        'SELECT * FROM poi ORDER BY service_name(name),name,cls,lat,lon'):
+                    key = (name or '').lower()
+                    if key != group:
+                        group, positions = key, []
+                    if name:
+                        if any(abs(y-oy)<.0007 and abs(x-ox)<.0009 for oy,ox in positions):
+                            continue
+                        positions.append((y, x))
+                    km = round(server.haversine(0, 0, y, x)[0], 3)
+                    expected.append((cls, name, x, y, km, ''))
+                expected.sort(key=lambda r: (r[4], server._content_order(
+                    (r[1], r[0], r[3], r[2], None, None, None))))
+                actual = self.service_representatives(rows)
+                self.assertEqual(actual, expected)
+
+    def test_water_fts_traverses_each_used_word_set_once(self):
+        import re
+        import server
+        from contextlib import closing
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            geo = Path(tmp)
+            with closing(sqlite3.connect(geo / 'water.sqlite')) as db:
+                db.executescript(
+                    'CREATE TABLE resource(id INTEGER PRIMARY KEY,kind,name,lat,lon,detail);'
+                    'CREATE VIRTUAL TABLE water_fts USING fts5(name,detail);')
+                names = ('Alpha Beta', 'Alpha', 'Beta', 'Gamma')
+                for id_, name in enumerate(names, 1):
+                    db.execute('INSERT INTO resource VALUES (?,\'lake\',?,0,0,\'{}\')', (id_, name))
+                    db.execute('INSERT INTO water_fts(rowid,name,detail) VALUES (?,?,\'{}\')', (id_, name))
+                statements = []
+                db.set_trace_callback(statements.append)
+                with mock.patch.object(server.map_sets, 'connection', return_value=db):
+                    for query, traversals, expected in (
+                            ('Alpha Beta', 1, {'Alpha Beta'}),  # full match breaks early
+                            ('Alpha Delta', 3, {'Alpha', 'Alpha Beta'}),  # partial fallback
+                            ('Missing Absent', 3, set()),
+                            ('Gamma', 1, {'Gamma'})):
+                        with self.subTest(query=query):
+                            statements.clear()
+                            result = server._water_places(geo, query)
+                            self.assertEqual({r['name'] for score, r in result}, expected)
+                            count = sum(len(re.findall(r'\bwater_fts MATCH\b', sql))
+                                        for sql in statements)
+                            self.assertEqual(count, traversals,
+                                             'FTS existence probe repeated the MATCH traversal')
+                # The original existence probe propagated released-handle
+                # errors. Materializing rowids must preserve that contract.
+                from types import SimpleNamespace
+                removed = SimpleNamespace(execute=mock.Mock(
+                    side_effect=server.map_sets.MapRemoved('removed')))
+                with mock.patch.object(server.map_sets, 'connection', return_value=removed):
+                    with self.assertRaises(server.map_sets.MapRemoved):
+                        server._water_places(geo, 'Gamma')
+
+    def test_spread_members_use_subquadratic_proximity_work(self):
+        import server
+        from unittest import mock
+        rows = [('hospital', 'Clinic', -95., 39+i*.001) for i in range(10000)]
+        comparisons = 0
+        def counted_abs(value):
+            nonlocal comparisons
+            comparisons += 1
+            return abs(value)
+        with mock.patch.object(server, 'abs', counted_abs, create=True):
+            result = self.service_representatives(rows)
+        self.assertEqual(len(result), 10000)
+        self.assertLess(comparisons, 100000,
+                        'same-name spread scanned all previously kept positions')
+
+
 if __name__ == '__main__':
     unittest.main()
