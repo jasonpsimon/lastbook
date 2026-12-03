@@ -405,13 +405,15 @@ class MapSetsTest(unittest.TestCase):
                     self.assertEqual([p['name'] for p in server.resource_near(39,-95,'fish_stocking',limit)],
                                      [f'Lake {i:03}' for i in range(limit)])
 
-    def test_fish_nearest_keeps_separate_same_name_cross_map_locations(self):
-        import server
-        for name, lon in [('alpha',-95), ('beta',-94.99998)]:
-            self.resource_fixture(name, [(1,'fish_stocking','Lake',39,lon,
-                                          '{"FishType":"Trout"}','survey',name)])
-        with self.server_library():
-            self.assertEqual(len(server.resource_near(39,-95,'fish_stocking',2)), 2)
+    def test_fish_nearest_same_name_cross_map_locations_match_combined(self):
+        rows = [(1,'fish_stocking','Lake',39,-95,'{"FishType":"Trout"}','survey','a'),
+                (2,'fish_stocking','Lake',39,-94.99998,'{"FishType":"Trout"}','survey','b')]
+        args = ((-96,38,-94,40), (39,-95), ['fish_stocking'])
+        combined = self.split_inventory_snapshot([rows], *args)
+        # The upstream nearest key rounds coordinates to .001 degrees, even
+        # when the records are more than a metre apart. Map splits cannot undo it.
+        self.assertEqual(len(combined['nearest']['fish_stocking']), 1)
+        self.assertEqual(self.split_inventory_snapshot([rows[:1],rows[1:]], *args), combined)
 
     def test_fish_records_across_maps_count_one_named_location(self):
         import server
@@ -430,51 +432,142 @@ class MapSetsTest(unittest.TestCase):
             self.assertEqual(pins['points'][0]['name'], 'Lake')
             self.assertEqual(pins['points'][0]['detail'], {'FishType':'Trout'})
 
-    def test_fish_same_name_separate_maps_are_separate_sites(self):
+    def split_inventory_snapshot(self, partitions, box, centre, kinds, zoom=8):
+        """Query the same inventory through the public APIs, without a real library."""
         import server
-        for name, lat, lon in [('alpha',39.01,-94.99), ('beta',39.02,-94.98)]:
-            self.resource_fixture(name, [(1,'fish_stocking','Clear Lake',lat,lon,
-                                          '{"FishType":"Trout"}','survey',name)])
-        with self.server_library():
-            view = server.resource_view(-96,38,-94,40,8,['fish_stocking'])
-            self.assertEqual(view['records'], 2)
-            self.assertEqual(sum(p['count'] for p in view['points']), 2)
-            self.assertEqual(view['points'][0]['name'], '2 locations')
-            self.assertEqual(server.pins(-96,38,-94,40,8,['fish_stocking'])['sites'], 2)
-
-    def test_fish_cross_map_site_identity_is_metric_and_wraps(self):
-        import server
+        from contextlib import closing
         from engine import map_sets
-        cases = [(39,-95,39,-94.999999,1),  # same place, under 1 metre
-                 (39,-95,39,-94.99998,2),  # different place, over 1 metre
-                 (0,179.999999,0,-179.999999,1),  # cross the seam
-                 (39,-95,39,-95,2)]  # different names never merge
-        for index, (lat,lon,y,x,sites) in enumerate(cases):
+        paths = []
+        try:
+            for name, rows in zip(('alpha', 'beta', 'gamma'), partitions):
+                geo = self.lib / 'derived/geo/maps' / name / 'derived/geo'
+                geo.mkdir(parents=True, exist_ok=True)
+                unit = geo.parents[1]
+                (unit / 'map-set.json').write_text(json.dumps({'name': name}), encoding='utf-8')
+                resources = [r for r in rows if r[1] != 'hospital']
+                paths.append(self.resource_fixture(name, resources))
+                path = geo / 'national.sqlite'
+                paths.append(path)
+                with closing(sqlite3.connect(path)) as db:
+                    db.execute('CREATE TABLE poi(id INTEGER PRIMARY KEY,cls,name,lon,lat)')
+                    db.executemany('INSERT INTO poi VALUES (?,?,?,?,?)',
+                                   [(r[0],r[1],r[2],r[4],r[3]) for r in rows if r[1] == 'hospital'])
+                    db.commit()
+            self.registry({name: {} for name in ('alpha', 'beta', 'gamma')[:len(partitions)]})
+            with self.server_library():
+                resources = [k for k in kinds if k != 'hospital']
+                west,south,east,north = box
+                lat,lon = centre
+                result = {'view': server.resource_view(west,south,east,north,zoom,resources),
+                          'pins': server.pins(west,south,east,north,zoom,kinds),
+                          'members': server.members(west,south,east,north,kinds,lat,lon,limit=100),
+                          'nearest': {k: server.near(lat,lon,[k],50) for k in kinds}}
+            # SQL/map discovery order is not part of these unordered collections.
+            # Arithmetic regrouping can change only the final floating-point bits.
+            from typing import Any
+            def canonical(value, collection='') -> Any:
+                if isinstance(value, float):
+                    return round(value, 10)
+                if isinstance(value, dict):
+                    return {k: canonical(v, k) for k,v in value.items()}
+                if isinstance(value, list):
+                    values = [canonical(v) for v in value]
+                    return (sorted(values, key=lambda v: json.dumps(v, sort_keys=True))
+                            if collection in ('points', 'items') else values)
+                return value
+            return canonical(result)
+        finally:
+            map_sets.close_all(self.lib)
+            server._pins.cache_clear()
+            for path in paths:
+                path.unlink()
+
+    def test_fish_centroid_drift_split_maps_matches_combined_inventory(self):
+        rows = [(1,'fish_stocking','Clear Lake',39,-95,'{"FishType":"Trout"}','survey','a1'),
+                (2,'fish_stocking','Clear Lake',39,-94.9998,'{"FishType":"Trout"}','survey','a2'),
+                (3,'fish_stocking','Clear Lake',39,-95,'{"FishType":"Trout"}','survey','b1')]
+        args = ((-96,38,-94,40), (39,-95), ['fish_stocking'])
+        combined = self.split_inventory_snapshot([rows], *args)
+        self.assertEqual(combined['view']['records'], 3)
+        self.assertEqual(combined['view']['points'][0]['count'], 1)
+        self.assertEqual(combined['view']['points'][0]['name'], 'Clear Lake')
+        self.assertEqual(combined['view']['points'][0]['detail'], {'FishType': 'Trout'})
+        self.assertEqual(combined['pins']['sites'], 1)
+        self.assertEqual(self.split_inventory_snapshot([rows[:2], rows[2:]], *args), combined)
+
+    def test_seeded_inventory_is_invariant_under_map_splits(self):
+        import random
+        rng = random.Random(601)
+        rows = []
+        for i in range(36):
+            cell = i % 3
+            name = ('Clear Lake', None if i % 2 else '', 'Pond')[cell]
+            detail = json.dumps({'FishType': rng.choice(('Trout', 'Bass')),
+                                 'WeekOfPlantStart': f'2025-01-{i % 28 + 1:02}'})
+            rows.append((i+1, 'fish_stocking', name, 39.02 if cell == 0 else 39.02 + rng.random()*.0003,
+                         -94.98 + cell*.71 + rng.random()*.0003, detail, 'survey', f'fish-{i:02}'))
+        # Exercise both seam cells in full-world counts, pins and members.
+        # Public nearest candidate windows do not wrap the antimeridian in
+        # d7d3967 either (R5-ADV-04/R6-ADV-02). Do not assert cross-seam reachability.
+        for i, lon in enumerate((179.9998, 179.9999, -179.9998, -179.9999), 37):
+            rows.append((i,'fish_stocking','Seam lake',0,lon,
+                         '{"FishType":"Trout"}','survey',f'fish-{i:02}'))
+        for i in range(8):
+            for kind in ('mineral', 'hospital'):
+                id_ = len(rows) + 1
+                rows.append((id_,kind,f'{kind} {i}',39.01 + i*.002,-94.97 + i*.015,
+                             '{}','survey',f'{kind}-{i}'))
+        box, centre = (-180,-1,180,40), (39.02,-94.97)
+        kinds = ['fish_stocking', 'mineral', 'hospital']
+        combined = self.split_inventory_snapshot([rows], box, centre, kinds)
+        self.assertEqual(combined['view']['records'], 48)
+        self.assertEqual(combined['members']['total'], len(rows))
+        assignments = [('alternating-2', [i % 2 for i in range(len(rows))], 2),
+                       ('alternating-3', [i % 3 for i in range(len(rows))], 3),
+                       ('random-2', [rng.randrange(2) for _ in rows], 2),
+                       ('random-3', [rng.randrange(3) for _ in rows], 3)]
+        for label, assignment, count in assignments:
+            for duplicate in (False, True):
+                with self.subTest(split=label, duplicated_border=duplicate):
+                    parts = [[r for r,owner in zip(rows,assignment) if owner == n]
+                             for n in range(count)]
+                    if duplicate:
+                        # Exact source+source_id border copies, with colliding
+                        # local rowids in otherwise independently partitioned maps.
+                        for index in (0, 5, 36, 38, 40, 41):
+                            parts[(assignment[index]+1) % count].append(rows[index])
+                    actual = self.split_inventory_snapshot(parts, box, centre, kinds)
+                    self.assertEqual(actual, combined)
+
+    def test_fish_same_name_separate_maps_match_combined_sites(self):
+        rows = [(1,'fish_stocking','Clear Lake',39.01,-94.99,'{"FishType":"Trout"}','survey','a'),
+                (2,'fish_stocking','Clear Lake',39.02,-94.98,'{"FishType":"Trout"}','survey','b')]
+        args = ((-96,38,-94,40), (39,-95), ['fish_stocking'])
+        combined = self.split_inventory_snapshot([rows], *args)
+        # R5-ADV-02: upstream groups these distinct same-name lakes in one cell.
+        # Keep the case, but require combined-map parity rather than two sites.
+        self.assertEqual(combined['view']['records'], 2)
+        self.assertEqual(combined['view']['points'][0]['count'], 1)
+        self.assertEqual(combined['view']['points'][0]['name'], 'Clear Lake')
+        self.assertEqual(combined['pins']['sites'], 1)
+        self.assertEqual(self.split_inventory_snapshot([rows[:1],rows[1:]], *args), combined)
+
+    def test_fish_cross_map_cell_and_display_keys_match_combined(self):
+        cases = [(39,-95,39,-94.999999,'Lake','b',1,2),  # under one metre
+                 (39,-95,39,-94.99998,'Lake','b',1,2),  # same cell/display key
+                 (0,179.999999,0,-179.999999,'Lake','b',2,2),  # distinct seam cells
+                 (39,-95,39,-95,'Other lake','b',2,2),
+                 (0,179.999999,0,-179.999999,'Lake','a',1,1)]  # same source record
+        for index, (lat,lon,y,x,name,key,sites,records) in enumerate(cases):
             with self.subTest(case=index):
-                paths = []
-                for name, yy, xx in [('alpha',lat,lon), ('beta',y,x)]:
-                    paths.append(self.resource_fixture(name, [(1,'fish_stocking',
-                        'Other lake' if index == 3 and name == 'beta' else 'Lake',yy,xx,
-                        '{"FishType":"Trout"}','survey',name)]))
-                try:
-                    with self.server_library():
-                        view = server.resource_view(-180,-1 if lat == 0 else 38,180,40,8,['fish_stocking'])
-                        self.assertEqual(view['records'], 2)
-                        self.assertEqual(sum(p['count'] for p in view['points']), sites)
-                        pins = server.pins(-180,-1 if lat == 0 else 38,180,40,8,['fish_stocking'])
-                        self.assertEqual(pins['sites'], sites)
-                        nearest = server._resource_rows(-180,-1 if lat == 0 else 38,180,40,
-                                                        ['fish_stocking'],(lat,lon),2)
-                        self.assertEqual(len(nearest), sites)
-                        if sites == 1:
-                            self.assertEqual(view['points'][0]['name'], 'Lake')
-                            self.assertEqual(view['points'][0]['detail'], {'FishType':'Trout'})
-                            self.assertLessEqual(server.haversine(lat,lon,view['points'][0]['lat'],
-                                                                 view['points'][0]['lon'])[0]*1000, 1)
-                finally:
-                    map_sets.close_all(self.lib)
-                    for path in paths:
-                        path.unlink()
+                rows = [(1,'fish_stocking','Lake',lat,lon,'{"FishType":"Trout"}','survey','a'),
+                        (2,'fish_stocking',name,y,x,'{"FishType":"Trout"}','survey',key)]
+                args = ((-180,-1 if lat == 0 else 38,180,40), (lat,lon), ['fish_stocking'])
+                combined = self.split_inventory_snapshot([rows], *args)
+                self.assertEqual(combined['view']['records'], records)
+                self.assertEqual(sum(p['count'] for p in combined['view']['points']), sites)
+                self.assertEqual(combined['pins']['sites'], sites)
+                self.assertEqual(self.split_inventory_snapshot([rows[:1],rows[1:]], *args), combined)
 
     def test_fish_same_map_name_grouping_keeps_upstream_behavior(self):
         import server
