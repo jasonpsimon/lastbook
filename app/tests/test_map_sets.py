@@ -1665,6 +1665,83 @@ class MemberPerformanceTest(unittest.TestCase):
             db.executemany('INSERT INTO poi VALUES (?,?,?,?)', rows)
             return server._member_services([(db, 'FROM poi', ())], (0, 0), limit=len(rows))
 
+    @staticmethod
+    def linear_member_services(queries, centre, limit=2000, single_source=False):
+        """Pre-bucket ordered greedy reference, including round(NULL km)."""
+        import heapq
+        import server
+        raw = []
+        for db, where, args in queries:
+            km = server._distance_sql(db, 'lat,lon', centre)
+            raw.extend(db.execute('SELECT cls,name,lon,lat,' + km + ' ' + where, args))
+        raw.sort(key=lambda r: ((r[1] or '').lower(), r[1] is not None,
+                               r[1] or '', r[0], r[3], r[2]))
+        group, positions, kept = None, [], []
+        for cls, name, x, y, km in raw:
+            key = (name or '').lower()
+            if key != group:
+                group, positions = key, []
+            if name:
+                if any(abs(y-oy)<.0007 and abs(x-ox)<.0009 for oy, ox in positions):
+                    continue
+                positions.append((y, x))
+            kept.append((cls, name, x, y, round(km, 3), ''))
+        rows = heapq.nsmallest(limit+1, kept, key=lambda r: (
+            r[4], server._content_order((r[1], r[0], r[3], r[2], None, None, None))))
+        out = server._MapRows(rows[:limit])
+        out.capped = len(raw)>limit or len(rows)>limit
+        return out
+
+    def test_nonfinite_members_preserve_linear_exception_and_http_body(self):
+        import server
+        from contextlib import closing
+        from unittest import mock
+        class Capture(server.Handler):
+            def __init__(self, path):
+                self.path, self.response = path, None
+            def host_ok(self): return True
+            def lan_ok(self): return True
+            def path_ok(self, path): return True
+            def send_json(self, data, status=200, **kwargs):
+                self.response = status, data
+        with tempfile.TemporaryDirectory() as tmp:
+            lib = Path(tmp)
+            geo = lib / 'derived/geo'
+            geo.mkdir(parents=True)
+            (lib / 'map-set.json').write_text('{"name":"KS","files":{}}', encoding='utf-8')
+            for axis in (2, 3):
+                for value in (float('inf'), -float('inf'), float('nan')):
+                    with self.subTest(axis=axis, value=value):
+                        with closing(sqlite3.connect(geo / 'national.sqlite')) as db:
+                            db.executescript('DROP TABLE IF EXISTS poi; CREATE TABLE poi('
+                                             'id INTEGER PRIMARY KEY,cls TEXT,name TEXT,lon REAL,lat REAL);')
+                            row = ['hospital', 'Clinic', -94.75, 39.25]
+                            row[axis] = value
+                            db.executemany('INSERT INTO poi(cls,name,lon,lat) VALUES(?,?,?,?)',
+                                           [('hospital', 'Clinic', -94.75, 39.25), row])
+                            db.commit()
+                        path = ('/api/map/members?west=-inf&south=-inf&east=inf&north=inf'
+                                '&kinds=hospital&lat=39.25&lon=-94.75')
+                        with mock.patch.object(server.lastbook_paths, 'DATA', lib):
+                            with mock.patch.object(server, '_member_services', self.linear_member_services):
+                                reference = Capture(path)
+                                reference.do_GET()
+                            actual = Capture(path)
+                            actual.do_GET()
+                            self.assertEqual(actual.response, reference.response)
+                            if value == value:
+                                self.assertEqual(reference.response, (
+                                    500, {'error': 'Server error (TypeError).'}))
+                                queries = list(server._service_queries(
+                                    -float('inf'), -float('inf'), float('inf'), float('inf'), ['hospital']))
+                                with self.assertRaises(TypeError):
+                                    self.linear_member_services(queries, (39.25, -94.75))
+                                with self.assertRaises(TypeError):
+                                    server._member_services(queries, (39.25, -94.75))
+                            else:  # sqlite binds NaN as NULL, excluded by BETWEEN
+                                self.assertEqual(reference.response[0], 200)
+                        server.map_sets.close_all(lib)
+
     def test_member_representatives_match_linear_scan(self):
         import math
         import random
@@ -1740,6 +1817,61 @@ class MemberPerformanceTest(unittest.TestCase):
                 actual = self.service_representatives(rows)
                 self.assertEqual(actual, expected)
 
+    def test_exact_duplicate_members_match_linear_reference(self):
+        import math
+        import random
+        import server
+        from unittest import mock
+        rng = random.Random(11120301)
+        cases = []
+        for axis, threshold in ((2, .0009), (3, .0007)):
+            rows = []
+            for value in (-threshold, math.nextafter(-threshold, 0), -0., 0.,
+                          math.nextafter(threshold, 0), threshold,
+                          math.nextafter(threshold, math.inf), 2*threshold):
+                row = ['hospital', 'Clinic', 0., 0.]
+                row[axis] = value
+                rows.extend([tuple(row)] * 13)
+            cases.append(rows + [('pharmacy', 'clinic', 0., 0.)] * 10 +
+                         [('hospital', '', 0., 0.)] * 10)
+        for _ in range(20):
+            rows = []
+            for i in range(150):
+                if rows and rng.random() < .7:
+                    rows.append(rng.choice(rows))
+                else:
+                    rows.append((rng.choice(('hospital', 'pharmacy')),
+                                 rng.choice(('Clinic', 'clinic', 'CLINIC', 'Other', '', None)),
+                                 rng.randrange(-10, 11)*.0003, rng.randrange(-10, 11)*.0002))
+            rng.shuffle(rows)
+            cases.append(rows)
+        for i, rows in enumerate(cases):
+            with self.subTest(case=i):
+                actual = self.service_representatives(rows)
+                with mock.patch.object(server, '_member_services', self.linear_member_services):
+                    expected = self.service_representatives(rows)
+                self.assertEqual(actual, expected)
+                self.assertEqual(actual.capped, expected.capped)
+
+    def test_exact_duplicate_members_bound_bucket_computations(self):
+        import sys
+        calls = 0
+        def profile(frame, event, arg):
+            nonlocal calls
+            if event == 'c_call' and getattr(arg, '__name__', '') == 'as_integer_ratio':
+                calls += 1
+        distinct = [('hospital', 'Clinic', -95., 39+i*.001) for i in range(40)]
+        rows = distinct * 100
+        previous = sys.getprofile()
+        try:
+            sys.setprofile(profile)
+            actual = self.service_representatives(rows)
+        finally:
+            sys.setprofile(previous)
+        self.assertEqual(len(actual), len(distinct))
+        self.assertLessEqual(calls, 2 + 2*len(distinct),
+                             'exact kept repeats recomputed spatial buckets')
+
     def test_water_fts_traverses_each_used_word_set_once(self):
         import re
         import server
@@ -1779,6 +1911,41 @@ class MemberPerformanceTest(unittest.TestCase):
                 with mock.patch.object(server.map_sets, 'connection', return_value=removed):
                     with self.assertRaises(server.map_sets.MapRemoved):
                         server._water_places(geo, 'Gamma')
+
+    def test_water_fts_streams_rowids_without_eager_execute(self):
+        import server
+        from contextlib import closing
+        from unittest import mock
+        class StreamingConnection:
+            def __init__(self, db):
+                self.db = db
+            def execute(self, sql, args=()):
+                self_test.assertNotIn('water_fts MATCH', sql,
+                                     'FTS rowids materialized by cached execute')
+                return self.db.execute(sql, args)
+            def rows(self, sql, args=()):
+                with closing(self.db.execute(sql, args)) as cursor:
+                    yield from cursor
+        self_test = self
+        with tempfile.TemporaryDirectory() as tmp:
+            geo = Path(tmp)
+            with closing(sqlite3.connect(geo / 'water.sqlite')) as db:
+                db.executescript('CREATE TABLE resource(id INTEGER PRIMARY KEY,kind,name,lat,lon,detail);'
+                                 'CREATE VIRTUAL TABLE water_fts USING fts5(name,detail);')
+                # Dropped-word matches and exact signed 64-bit rowids must
+                # survive JSON transport without float conversion.
+                for id_, name in ((-9223372036854775808, 'Alpha'),
+                                  (9007199254740993, 'Beta'), (9223372036854775807, 'Alpha Beta')):
+                    db.execute('INSERT INTO resource VALUES (?,\'lake\',?,0,0,\'{}\')', (id_, name))
+                    db.execute('INSERT INTO water_fts(rowid,name,detail) VALUES (?,?,\'{}\')', (id_, name))
+                with mock.patch.object(server.map_sets, 'connection', return_value=StreamingConnection(db)):
+                    for query, expected in (
+                            ('Alpha Beta Missing', {'Alpha Beta'}),
+                            ('Alpha Missing', {'Alpha', 'Alpha Beta'}),
+                            ('Beta Missing', {'Beta', 'Alpha Beta'})):
+                        with self.subTest(query=query):
+                            result = server._water_places(geo, query)
+                            self.assertEqual({row['name'] for score, row in result}, expected)
 
     def test_spread_members_use_subquadratic_proximity_work(self):
         import server
