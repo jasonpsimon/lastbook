@@ -362,9 +362,9 @@ class MapSetsTest(unittest.TestCase):
             self.assertEqual(server.pins(*args, 14, ['hospital'])['sites'], 3)
             self.assertEqual(server.members(*args, ['hospital'], 13, 0)['total'], 3)
 
-    def resource_fixture(self, name, rows):
+    def resource_fixture(self, name, rows, water=False):
         from contextlib import closing
-        path = self.lib / 'derived/geo/maps' / name / 'library-data/geography/resources/atlas.sqlite'
+        path = self.lib / 'derived/geo/maps' / name / ('derived/geo/water.sqlite' if water else 'library-data/geography/resources/atlas.sqlite')
         path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(path)) as db:
             db.executescript('CREATE TABLE resource(id INTEGER PRIMARY KEY,kind,name,lat,lon,detail,source,source_id); '
@@ -432,7 +432,7 @@ class MapSetsTest(unittest.TestCase):
             self.assertEqual(pins['points'][0]['name'], 'Lake')
             self.assertEqual(pins['points'][0]['detail'], {'FishType':'Trout'})
 
-    def split_inventory_snapshot(self, partitions, box, centre, kinds, zoom=8):
+    def split_inventory_snapshot(self, partitions, box, centre, kinds, zoom=8, nearest_limit=50, member_limit=100):
         """Query the same inventory through the public APIs, without a real library."""
         import server
         from contextlib import closing
@@ -444,8 +444,9 @@ class MapSetsTest(unittest.TestCase):
                 geo.mkdir(parents=True, exist_ok=True)
                 unit = geo.parents[1]
                 (unit / 'map-set.json').write_text(json.dumps({'name': name}), encoding='utf-8')
-                resources = [r for r in rows if r[1] != 'hospital']
+                resources = [r for r in rows if r[1] not in ('hospital','lake')]
                 paths.append(self.resource_fixture(name, resources))
+                paths.append(self.resource_fixture(name, [r for r in rows if r[1] == 'lake'], water=True))
                 path = geo / 'national.sqlite'
                 paths.append(path)
                 with closing(sqlite3.connect(path)) as db:
@@ -460,8 +461,8 @@ class MapSetsTest(unittest.TestCase):
                 lat,lon = centre
                 result = {'view': server.resource_view(west,south,east,north,zoom,resources),
                           'pins': server.pins(west,south,east,north,zoom,kinds),
-                          'members': server.members(west,south,east,north,kinds,lat,lon,limit=100),
-                          'nearest': {k: server.near(lat,lon,[k],50) for k in kinds}}
+                          'members': server.members(west,south,east,north,kinds,lat,lon,limit=member_limit),
+                          'nearest': {k: server.near(lat,lon,[k],nearest_limit) for k in kinds}}
             # SQL/map discovery order is not part of these unordered collections.
             # Arithmetic regrouping can change only the final floating-point bits.
             from typing import Any
@@ -481,6 +482,335 @@ class MapSetsTest(unittest.TestCase):
             server._pins.cache_clear()
             for path in paths:
                 path.unlink()
+
+    def test_distinct_submetre_services_and_exact_overlap_copies(self):
+        # R7-ACCEPT-01: local poi ids are build counters, not OSM identities.
+        for name in (None, ''):
+            rows = [(1,'hospital',name,39,-95,'{}','survey','a'),
+                    (2,'hospital',name,39 + .9/111194.92664455874,-95,'{}','survey','b')]
+            args = ((-96,38,-94,40), (39,-95), ['hospital'])
+            with self.subTest(name=name):
+                combined = self.split_inventory_snapshot([rows], *args)
+                self.assertEqual(combined['pins']['sites'], 2)
+                self.assertEqual(combined['members']['total'], 2)
+                self.assertEqual(len(combined['nearest']['hospital']), 2)
+                self.assertEqual(self.split_inventory_snapshot([rows[:1],rows[1:]], *args), combined)
+                self.assertEqual(self.split_inventory_snapshot([rows,rows], *args), combined)
+
+    def test_nearest_exact_ties_choose_content_not_map_or_row_order(self):
+        # R7-ACCEPT-02 includes display-key ties and distinct limit=1 picks.
+        for kind in ('fish_stocking', 'mineral', 'lake'):
+            rows = [(99,kind,'Tie Lake' if kind == 'fish_stocking' else 'Alpha',39,-95,'{"FishType":"Trout","Counties":"A"}','survey','a'),
+                    (1,kind,'Tie Lake' if kind == 'fish_stocking' else 'Other',39,-95,
+                     '{"FishType":"Trout","Counties":"B"}','survey','b')]
+            args = ((-96,38,-94,40), (39,-95), [kind])
+            with self.subTest(kind=kind):
+                combined = self.split_inventory_snapshot([rows], *args, nearest_limit=1)
+                for parts in ([rows[::-1]], [rows[1:],rows[:1]], [rows[:1],rows[1:]]):
+                    self.assertEqual(self.split_inventory_snapshot(parts, *args, nearest_limit=1), combined)
+                self.assertIn('A', combined['nearest'][kind][0]['detail'] if kind == 'fish_stocking'
+                              else combined['nearest'][kind][0]['name'])
+
+    def test_same_name_group_representative_uses_content_not_max_latitude(self):
+        # R7-ACCEPT-03: upstream's first/last row and SQL's MAX row are accidental.
+        rows = [(9,'fish_stocking','Clear Lake',39.01,-94.99,
+                 '{"FishType":"Trout","Counties":"A"}','survey','z'),
+                (1,'fish_stocking','Clear Lake',39.02,-94.98,
+                 '{"FishType":"Trout","Counties":"B"}','survey','a')]
+        args = ((-96,38,-94,40), (39,-95), ['fish_stocking'])
+        combined = self.split_inventory_snapshot([rows], *args)
+        self.assertEqual(combined['view']['points'][0]['detail']['Counties'], 'A')
+        self.assertEqual(combined['pins']['points'][0]['detail']['Counties'], 'A')
+        for parts in ([rows[::-1]], [rows[:1],rows[1:]], [rows[1:],rows[:1]]):
+            self.assertEqual(self.split_inventory_snapshot(parts, *args), combined)
+
+    def place_snapshot(self, partitions, limit=1):
+        import server
+        from contextlib import closing
+        from engine import map_sets
+        paths = []
+        try:
+            for name, rows in zip(('alpha','beta','gamma'), partitions):
+                geo = self.lib / 'derived/geo/maps' / name / 'derived/geo'
+                geo.mkdir(parents=True, exist_ok=True)
+                (geo.parents[1] / 'map-set.json').write_text(json.dumps({'name':name}), encoding='utf-8')
+                path = geo / 'places.sqlite'
+                paths.append(path)
+                with closing(sqlite3.connect(path)) as db:
+                    db.executescript('CREATE TABLE place(id INTEGER PRIMARY KEY,name,kind,detail,lat,lon,rank,source);'
+                                     'CREATE VIRTUAL TABLE place_fts USING fts5(name,detail);')
+                    db.executemany('INSERT INTO place VALUES (?,?,?,?,?,?,?,?)', rows)
+                    db.executemany('INSERT INTO place_fts(rowid,name,detail) VALUES (?,?,?)',
+                                   [(r[0],r[1],r[3]) for r in rows])
+                    db.commit()
+            self.registry({name:{} for name in ('alpha','beta','gamma')[:len(partitions)]})
+            with self.server_library():
+                return server.places('Inventory', limit=limit, near=(39,-95))
+        finally:
+            map_sets.close_all(self.lib)
+            for path in paths:
+                path.unlink()
+
+    def test_search_rank_ties_choose_content_before_limit(self):
+        # R7-ACCEPT-04: equal effective rank used to retain map/row discovery order.
+        rows = [(1,'Zulu','Town','Inventory B',39,-95,1,'survey'),
+                (99,'Alpha','Town','Inventory A',39,-95,1,'survey')]
+        expected = self.place_snapshot([rows])
+        self.assertEqual(expected[0]['name'], 'Alpha')
+        for parts in ([rows[::-1]], [rows[:1],rows[1:]], [rows[1:],rows[:1]]):
+            self.assertEqual(self.place_snapshot(parts), expected)
+
+    def test_source_identity_representative_is_content_based(self):
+        rows = [(1,'mineral','Zulu',39,-95,'{"commod1":"zinc"}','survey','same'),
+                (2,'mineral','Alpha',39.01,-95,'{"commod1":"gold"}','survey','same')]
+        args = ((-96,38,-94,40), (39,-95), ['mineral'])
+        combined = self.split_inventory_snapshot([rows], *args)
+        self.assertEqual(combined['nearest']['mineral'][0]['name'], 'Alpha')
+        for parts in ([rows[::-1]], [rows[:1],rows[1:]], [rows[1:],rows[:1]]):
+            self.assertEqual(self.split_inventory_snapshot(parts, *args), combined)
+
+    def test_missing_source_identity_preserves_null_empty_and_local_multiplicity(self):
+        rows = [(1,'mineral','Mine',39,-95,'{}','survey',None),
+                (2,'mineral','Mine',39,-95,'{}','survey','')]
+        args = ((-96,38,-94,40), (39,-95), ['mineral'])
+        combined = self.split_inventory_snapshot([rows], *args)
+        self.assertEqual(combined['view']['records'], 2)
+        self.assertEqual(self.split_inventory_snapshot([rows[:1],rows[1:]], *args), combined)
+        # Two local records without source ids and the same content stay two
+        # when one map has only a sparse overlapping copy of that content.
+        rows[1] = (*rows[1][:-1], None)
+        combined = self.split_inventory_snapshot([rows], *args)
+        self.assertEqual(combined['view']['records'], 2)
+        self.assertEqual(self.split_inventory_snapshot([rows[:1],rows], *args), combined)
+
+    def content_partition_property(self):
+        import random
+        rows = [(1,'hospital',None,39,-95,'{}','survey','h1'),
+                (2,'hospital',None,39 + .9/111194.92664455874,-95,'{}','survey','h2'),
+                (3,'fish_stocking','Tie Lake',39,-95,'{"FishType":"Trout","Counties":"B"}','survey','f2'),
+                (4,'fish_stocking','Tie Lake',39,-95,'{"FishType":"Trout","Counties":"A"}','survey','f1'),
+                (5,'fish_stocking','Group Lake',39.01,-94.99,'{"FishType":"Bass","Counties":"A"}','survey','g1'),
+                (6,'fish_stocking','Group Lake',39.02,-94.98,'{"FishType":"Bass","Counties":"B"}','survey','g2'),
+                (7,'mineral','Zulu',39,-95,'{"commod1":"zinc"}','survey','m1'),
+                (8,'mineral','Alpha',39,-95,'{"commod1":"gold"}','survey','m2'),
+                (9,'lake','Zulu Lake',39,-95,'{"state":"MO"}','water','w1'),
+                (10,'lake','Alpha Lake',39,-95,'{"state":"KS"}','water','w2')]
+        box, centre = (-96,38,-94,40), (39,-95)
+        kinds = ['hospital','fish_stocking','mineral','lake']
+        combined = self.split_inventory_snapshot([rows],box,centre,kinds,nearest_limit=1)
+        places = [(1,'Zulu','Town','Inventory B',39,-95,1,'survey'),
+                  (2,'Alpha','Town','Inventory A',39,-95,1,'survey')]
+        search = self.place_snapshot([places])
+        rng = random.Random(770239)
+        for count in (2,3):
+            for trial in range(4):
+                assignment = [rng.randrange(count) for _ in rows]
+                parts = [[r for r,a in zip(rows,assignment) if a == n] for n in range(count)]
+                for duplicate in (False,True):
+                    copied = [part[:] for part in parts]
+                    if duplicate:
+                        for i in (0,3,6,8):
+                            copied[(assignment[i]+1) % count].append(rows[i])
+                    with self.subTest(count=count,trial=trial,duplicate=duplicate):
+                        self.assertEqual(self.split_inventory_snapshot(copied,box,centre,kinds,nearest_limit=1),combined)
+                self.assertEqual(self.place_snapshot([[places[1]],[places[0]]]),search)
+        # Upstream's longitude candidate omission is deliberately excluded.
+        return {'inventory':combined,'search':search}
+
+    def test_content_partition_property(self):
+        self.content_partition_property()
+
+    def test_content_partition_property_under_two_hash_seeds(self):
+        import os
+        import subprocess
+        import sys
+        code = ('import json; from app.tests.test_map_sets import MapSetsTest; '
+                'case=MapSetsTest(); case.setUp(); '
+                'print(json.dumps(case.content_partition_property(),sort_keys=True)); case.doCleanups()')
+        outputs = []
+        for seed in ('0','1'):
+            env = {k:v for k,v in os.environ.items() if k not in ('PYTHONPATH','LASTBOOK_DATA')}
+            env['PYTHONHASHSEED'] = seed
+            run = subprocess.run([sys.executable,'-B','-c',code],cwd=Path(__file__).resolve().parents[2],
+                                 env=env,capture_output=True,text=True,encoding='utf-8',timeout=120)
+            self.assertEqual(run.returncode,0,run.stderr)
+            outputs.append(json.loads(run.stdout))
+        self.assertEqual(outputs[0],outputs[1])
+
+    def test_single_map_non_ties_match_fixed_d7d3967_outputs(self):
+        # Captured by executing d7d3967 server.py, not inferred from this engine.
+        rows = [(1,'fish_stocking','Clear Lake',39,-95,'{"FishType":"Trout","Counties":"KS"}','survey','fish'),
+                (2,'mineral','Gold Mine',39.02,-94.98,'{"commod1":"gold"}','survey','mineral'),
+                (3,'hospital','Clinic',39.01,-94.99,'{}','survey','hospital')]
+        actual = self.split_inventory_snapshot([rows],(-96,38,-94,40),(39,-95),
+                                               ['fish_stocking','mineral','hospital'],zoom=17)
+        actual['search'] = self.place_snapshot([[(1,'Nearby','Town','Inventory',39,-95,1,'survey'),
+                                                (2,'Faraway','Town','Inventory',40,-95,2,'survey')]],limit=2)
+        expected = {'view': {'points': [{'cls': 'fish_stocking',
+                              'lat': 39.0,
+                              'lon': -95.0,
+                              'count': 1,
+                              'record_count': 1,
+                              'name': 'Clear Lake',
+                              'label': 'Fish-stocking record',
+                              'detail': {'FishType': 'Trout', 'Counties': 'KS'},
+                              'source': 'survey'},
+                             {'cls': 'mineral',
+                              'lat': 39.02,
+                              'lon': -94.98,
+                              'count': 1,
+                              'record_count': 1,
+                              'name': 'Gold Mine',
+                              'label': 'Recorded mineral / mine',
+                              'detail': {'commod1': 'gold'},
+                              'source': 'survey'}],
+                  'records': 2,
+                  'truncated': False},
+         'pins': {'points': [{'kinds': {'mineral': 1},
+                              'count': 1,
+                              'records': 1,
+                              'lat': 39.02,
+                              'lon': -94.98,
+                              'bbox': [-94.98, 39.02, -94.98, 39.02],
+                              'name': 'Gold Mine',
+                              'detail': {'commod1': 'gold'},
+                              'source': 'survey',
+                              'cls': 'mineral',
+                              'label': 'Recorded mineral / mine',
+                              'summary': 'gold',
+                              'spot': False},
+                             {'kinds': {'hospital': 1},
+                              'count': 1,
+                              'records': 1,
+                              'lat': 39.01,
+                              'lon': -94.99,
+                              'bbox': [-94.99, 39.01, -94.99, 39.01],
+                              'name': 'Clinic',
+                              'detail': {},
+                              'source': '',
+                              'cls': 'hospital',
+                              'label': 'Hospital',
+                              'summary': '',
+                              'spot': False},
+                             {'kinds': {'fish_stocking': 1},
+                              'count': 1,
+                              'records': 1,
+                              'lat': 39.0,
+                              'lon': -95.0,
+                              'bbox': [-95, 39, -95, 39],
+                              'name': 'Clear Lake',
+                              'detail': {'FishType': 'Trout', 'Counties': 'KS'},
+                              'source': 'survey',
+                              'cls': 'fish_stocking',
+                              'label': 'Fish-stocking record',
+                              'summary': 'Trout · KS',
+                              'spot': False}],
+                  'sites': 3,
+                  'truncated': False,
+                  'cell': [1e-06, 1e-06]},
+         'members': {'items': [{'cls': 'fish_stocking',
+                                'label': 'Fish-stocking record',
+                                'name': 'Clear Lake',
+                                'lat': 39,
+                                'lon': -95,
+                                'detail': {'FishType': 'Trout', 'Counties': 'KS'},
+                                'summary': 'Trout · KS',
+                                'source': 'survey',
+                                'km': 0.0,
+                                'dir': 'north'},
+                               {'cls': 'hospital',
+                                'label': 'Hospital',
+                                'name': 'Clinic',
+                                'lon': -94.99,
+                                'lat': 39.01,
+                                'summary': '',
+                                'detail': {},
+                                'source': '',
+                                'km': 1.4082171193,
+                                'dir': 'north-east'},
+                               {'cls': 'mineral',
+                                'label': 'Recorded mineral / mine',
+                                'name': 'Gold Mine',
+                                'lat': 39.02,
+                                'lon': -94.98,
+                                'detail': {'commod1': 'gold'},
+                                'summary': 'gold',
+                                'source': 'survey',
+                                'km': 2.8163592731,
+                                'dir': 'north-east'}],
+                     'total': 3,
+                     'capped': False},
+         'nearest': {'fish_stocking': [{'cls': 'fish_stocking',
+                                        'label': 'Fish-stocking record',
+                                        'name': 'Clear Lake',
+                                        'lat': 39,
+                                        'lon': -95,
+                                        'km': 0.0,
+                                        'dir': 'north',
+                                        'detail': 'Trout · KS · historical stocking record',
+                                        'source': 'survey'}],
+                     'mineral': [{'cls': 'mineral',
+                                  'label': 'Recorded mineral / mine',
+                                  'name': 'Gold Mine',
+                                  'lat': 39.02,
+                                  'lon': -94.98,
+                                  'km': 2.82,
+                                  'dir': 'north-east',
+                                  'detail': 'gold',
+                                  'source': 'survey'}],
+                     'hospital': [{'cls': 'hospital',
+                                   'label': 'Hospital',
+                                   'name': 'Clinic',
+                                   'lat': 39.01,
+                                   'lon': -94.99,
+                                   'km': 1.41,
+                                   'dir': 'north-east'}]},
+         'search': [{'name': 'Nearby',
+                     'kind': 'Town',
+                     'detail': 'Inventory',
+                     'lat': 39,
+                     'lon': -95,
+                     'source': 'survey',
+                     'onMap': False},
+                    {'name': 'Faraway',
+                     'kind': 'Town',
+                     'detail': 'Inventory',
+                     'lat': 40,
+                     'lon': -95,
+                     'source': 'survey',
+                     'onMap': False}]}
+        self.assertEqual(actual, expected)
+
+    def test_member_limit_ties_choose_content(self):
+        rows = [(1,'hospital','Zulu',39,-95,'{}','survey','z'),
+                (99,'hospital','Alpha',39,-95,'{}','survey','a')]
+        args = ((-96,38,-94,40),(39,-95),['hospital'])
+        combined = self.split_inventory_snapshot([rows],*args,member_limit=1)
+        self.assertEqual(combined['members']['items'][0]['name'],'Alpha')
+        self.assertEqual(self.split_inventory_snapshot([rows[1:],rows[:1]],*args,member_limit=1),combined)
+
+    def test_mixed_cluster_kind_ties_choose_content(self):
+        import server
+        from contextlib import closing
+        from engine import map_sets
+        for kinds in (('pharmacy','hospital'),('hospital','pharmacy')):
+            paths = []
+            try:
+                for name,kind in zip(('alpha','beta'),kinds):
+                    path = self.lib / 'derived/geo/maps' / name / 'derived/geo/national.sqlite'
+                    paths.append(path)
+                    with closing(sqlite3.connect(path)) as db:
+                        db.execute('CREATE TABLE poi(id INTEGER PRIMARY KEY,cls,name,lon,lat)')
+                        db.execute('INSERT INTO poi VALUES (1,?,?,?,?)',(kind,kind,-95,39))
+                        db.commit()
+                with self.server_library():
+                    self.assertEqual(server.pins(-96,38,-94,40,8,['hospital','pharmacy'])['points'][0]['cls'],
+                                     'hospital')
+            finally:
+                map_sets.close_all(self.lib)
+                server._pins.cache_clear()
+                for path in paths:
+                    path.unlink()
 
     def test_fish_centroid_drift_split_maps_matches_combined_inventory(self):
         rows = [(1,'fish_stocking','Clear Lake',39,-95,'{"FishType":"Trout"}','survey','a1'),
@@ -867,7 +1197,7 @@ class MapSetsTest(unittest.TestCase):
             self.assertEqual(len(server._service_rows(9,39,11,41,['drinking_water'])), 2)
             self.assertEqual(server.pins(9,39,11,41,14,['drinking_water'])['sites'], 2)
 
-    def test_metric_deduplication_wraps_antimeridian(self):
+    def test_distinct_seam_content_is_not_a_duplicate(self):
         import server
         from contextlib import closing
         for name,x in [('alpha',179.999999),('beta',-179.999999)]:
@@ -878,8 +1208,10 @@ class MapSetsTest(unittest.TestCase):
                 db.commit()
         self.assertLess(server.haversine(0,179.999999,0,-179.999999)[0]*1000, 1)
         with self.server_library():
-            self.assertEqual(len(server._service_rows(-180,-1,180,1,['drinking_water'])), 1)
-            self.assertEqual(server.pins(-180,-1,180,1,8,['drinking_water'])['sites'], 1)
+            # X8 had no stable source identity, and these coordinates are not
+            # equal at 1e-7 degrees. Proximity across the seam is not identity.
+            self.assertEqual(len(server._service_rows(-180,-1,180,1,['drinking_water'])), 2)
+            self.assertEqual(server.pins(-180,-1,180,1,8,['drinking_water'])['sites'], 2)
 
     def test_cross_map_metric_deduplication_crosses_rounding_boundary(self):
         import server
