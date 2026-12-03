@@ -1224,26 +1224,15 @@ def _ranked_rows(queries, columns, coordinates, nearest=None, limit=2000):
         # callback is installed. Keep fetching until the global display limit,
         # not a prefix full of duplicate stocking records, has been filled.
         streams = [ranked(i,db,where,args) for i,(db,where,args) in enumerate(queries)]
-        fish, accepted, used = {}, [], set()
+        fish = set()
         for _,index,row in heapq.merge(*streams):
             if row[1] == 'fish_stocking':
                 key = (row[2],round(row[3],3),round(row[4],3),json.loads(row[5]).get('FishType'))
-                local = fish.setdefault(index,set())
-                if key in local:
+                if key in fish:
                     continue
-                local.add(key)  # preserve the upstream per-map lake/species display key
-                duplicate = False
-                for j,(old_index,old_key,old) in enumerate(accepted):
-                    if old_index == index or (index,j) in used:
-                        continue
-                    if (key[0] == old_key[0] and key[3] == old_key[3]
-                            and haversine(row[3],row[4],old[3],old[4])[0]*1000 <= 1):
-                        used.add((index,j))
-                        duplicate = True
-                        break
-                if duplicate:
-                    continue
-                accepted.append((index,key,row))
+                # The upstream lake/species display key applies to the union,
+                # not separately to each installed map.
+                fish.add(key)
             out.append(row)
             if len(out) == limit:
                 break
@@ -1285,17 +1274,17 @@ def _service_groups(west, south, east, north, kinds, cx, cy):
 
 
 def _resource_group_sources(west, south, east, north, kinds, cx, cy, crop_grid=True):
-    # Preserve the upstream name/cell grouping inside each map. Only merge those
-    # local summaries across maps when their names and metric positions match.
+    # Installed maps are one inventory: merge by the upstream kind/cell/name
+    # key, never by the distance between per-map centroids. Record identity
+    # deduplication has already happened in _resource_queries.
     with _group_store() as store:
-        store.execute('CREATE TABLE sites(k,x,y,site,n,sites,lat,lon,x0,x1,y0,y1,name,detail,source,'
+        store.execute('CREATE TABLE sites(k,x,y,site,n,sites,lat,lon,x0,x1,y0,y1,name,detail,source,sid,rid,'
                       'PRIMARY KEY(k,x,y,site))')
-        store.executescript('CREATE TABLE fish(id INTEGER PRIMARY KEY,name,lat,lon,x,y,site);'
-                            'CREATE INDEX fish_position ON fish(name,lat,lon);'
-                            'CREATE TABLE used(id,origin,PRIMARY KEY(id,origin));')
-        store.create_function('site_metres',4,lambda y,x,yy,xx: haversine(y,x,yy,xx)[0]*1000,
-                              deterministic=True)
-        for origin, (db, where, args) in enumerate(_resource_queries(west,south,east,north,kinds)):
+        def identity(source, source_id, id_):
+            # SQLite GROUP BY visits source keys in NULL/numeric/text order.
+            return tuple((0,'') if v is None else (1,v) if isinstance(v,(int,float)) else (2,v)
+                         for v in (source,source_id,id_))
+        for db, where, args in _resource_queries(west,south,east,north,kinds):
             g = ("CASE WHEN r.kind IN ('orchard','vineyard','berries','perennial_veg') AND ? > 1e-5 THEN 3 ELSE 1 END"
                  if crop_grid else '1')
             # _resource_queries has already collapsed nonempty source keys;
@@ -1305,38 +1294,26 @@ def _resource_group_sources(west, south, east, north, kinds, cx, cy, crop_grid=T
                    "r.name,r.detail,r.source,CASE WHEN r.kind='fish_stocking' THEN 1 ELSE COUNT(*) END,"
                    'CAST((r.lon+180)/(?*(' + g + ')) AS INT) AS gx,'
                    'CAST((r.lat+90)/(?*(' + g + ')) AS INT) AS gy,'
-                   "CASE WHEN r.kind='fish_stocking' THEN quote(r.name) ELSE '' END AS site "
+                   "CASE WHEN r.kind='fish_stocking' THEN quote(r.name) ELSE '' END AS site,r.source_id,r.id "
                    + where + ' GROUP BY r.kind,gx,gy,site')
             grid = (cx,cx,cy,cx) if crop_grid else (cx,cy)
             for row in _query_rows(db,sql,(*grid,*args)):
-                k,n,lat,lon,x0,x1,y0,y1,name,detail,source,sites,x,y,site = row
-                if k == 'fish_stocking':
-                    dy = 1 / 111000
-                    dx = dy / max(.01,math.cos(math.radians(lat)))
-                    windows = tuple(value for shift in (-360,0,360)
-                                    for value in (lon-dx+shift,lon+dx+shift))
-                    match = store.execute(
-                        'SELECT id,x,y,site,lon FROM fish WHERE name IS ? AND lat BETWEEN ? AND ? '
-                        'AND (lon BETWEEN ? AND ? OR lon BETWEEN ? AND ? OR lon BETWEEN ? AND ?) '
-                        'AND site_metres(lat,lon,?,?)<=1 '
-                        'AND NOT EXISTS(SELECT 1 FROM used WHERE used.id=fish.id AND origin=?) '
-                        'ORDER BY id LIMIT 1', (name,lat-dy,lat+dy,*windows,lat,lon,origin)).fetchone()
-                    if match:
-                        id_,x,y,site,anchor_lon = match
-                        # Average seam copies near +/-180, never at Greenwich.
-                        lon += 360 * round((anchor_lon-lon)/360)
-                    else:
-                        site = f'{origin}:{site}'
-                        id_ = store.execute('INSERT INTO fish(name,lat,lon,x,y,site) VALUES (?,?,?,?,?,?)',
-                                            (name,lat,lon,x,y,site)).lastrowid
-                    # One map cannot consume two local summaries into one site.
-                    store.execute('INSERT INTO used VALUES (?,?)', (id_,origin))
-                store.execute('INSERT INTO sites VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) '
+                k,n,lat,lon,x0,x1,y0,y1,name,detail,source,sites,x,y,site,sid,rid = row
+                # MAX(lat) selects the single-map summary's representative.
+                # Keep that same row across splits, including equal-latitude ties.
+                saved = store.execute('SELECT y1,name,detail,source,sid,rid FROM sites '
+                                      'WHERE k=? AND x=? AND y=? AND site=?',(k,x,y,site)).fetchone()
+                if saved and (saved[0] > y1 or saved[0] == y1
+                              and identity(*saved[3:]) < identity(source,sid,rid)):
+                    _,name,detail,source,sid,rid = saved
+                store.execute('INSERT INTO sites VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) '
                               'ON CONFLICT(k,x,y,site) DO UPDATE SET n=n+excluded.n,'
                               "sites=CASE WHEN k='fish_stocking' THEN 1 ELSE sites+excluded.sites END,"
                               'lat=lat+excluded.lat,lon=lon+excluded.lon,x0=MIN(x0,excluded.x0),'
-                              'x1=MAX(x1,excluded.x1),y0=MIN(y0,excluded.y0),y1=MAX(y1,excluded.y1)',
-                              (k,x,y,site,n,sites,lat*n,lon*n,x0,x1,y0,y1,name,detail,source))
+                              'x1=MAX(x1,excluded.x1),y0=MIN(y0,excluded.y0),y1=MAX(y1,excluded.y1),'
+                              'name=excluded.name,detail=excluded.detail,source=excluded.source,'
+                              'sid=excluded.sid,rid=excluded.rid',
+                              (k,x,y,site,n,sites,lat*n,lon*n,x0,x1,y0,y1,name,detail,source,sid,rid))
         for row in store.execute('SELECT k,SUM(n),SUM(lat)/SUM(n),SUM(lon)/SUM(n),MIN(x0),MAX(x1),'
                                  'MIN(y0),MAX(y1),name,detail,source,SUM(sites) FROM sites GROUP BY k,x,y'):
             lon = row[3]
