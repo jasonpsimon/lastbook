@@ -551,6 +551,153 @@ class MapSetsTest(unittest.TestCase):
             for path in paths:
                 path.unlink()
 
+    def test_r8_no_id_overlap_uses_seven_decimal_coordinates(self):
+        import server
+        for kind in ('mineral', 'lake'):
+            with self.subTest(kind=kind):
+                rows = [(1,kind,'Inventory',39.250000011,-94.75,'{}','survey',None),
+                        (2,kind,'Inventory',39.250000021,-94.75,'{}','survey',None)]
+                snapshot = self.split_inventory_snapshot([[rows[0]],[rows[1]]],
+                    (-96,38,-94,40),(39.25,-94.75),[kind])
+                self.assertEqual(snapshot['view']['records'], 1)
+                self.assertEqual(snapshot['pins']['sites'], 1)
+                self.assertEqual(snapshot['members']['total'], 1)
+                self.assertEqual(len(snapshot['nearest'][kind]), 1)
+
+    def test_r8_places_cap_uses_final_rank_then_content(self):
+        rows = [(i+1,f'Zulu {i:03}','Town','Inventory',39,-95,1,'survey') for i in range(205)]
+        rows.append((999,'Alpha 000','Town','Inventory',39,-95,1,'survey'))
+        combined = self.place_snapshot([rows], limit=50)
+        self.assertEqual(combined[0]['name'], 'Alpha 000')
+        self.assertEqual(self.place_snapshot([rows[::3],rows[1::3],rows[2::3]], limit=50), combined)
+        # The SQL prefix must honor proximity before rank, not just fix alphabetic ties.
+        rows[-1] = (999,'Alpha 000','Town','Inventory',39,-95,9,'survey')
+        rows[:-1] = [(r[0],r[1],r[2],r[3],45,-100,r[6],r[7]) for r in rows[:-1]]
+        combined = self.place_snapshot([rows])
+        self.assertEqual(combined[0]['name'], 'Alpha 000')
+        self.assertEqual(self.place_snapshot([rows[::2],rows[1::2]]), combined)
+
+    def test_r8_water_cap_uses_score_then_content(self):
+        import server
+        from engine import map_sets
+        def snapshot(partitions, indexed=False, near=None):
+            paths = []
+            try:
+                for name, rows in zip(('alpha','beta','gamma'), partitions):
+                    path = self.resource_fixture(name, rows, water=True)
+                    paths.append(path)
+                    if indexed:
+                        with sqlite3.connect(path) as db:
+                            db.execute('CREATE VIRTUAL TABLE water_fts USING fts5(name)')
+                            db.executemany('INSERT INTO water_fts(rowid,name) VALUES (?,?)', [(r[0],r[2]) for r in rows])
+                self.registry({name:{} for name in ('alpha','beta','gamma')[:len(partitions)]})
+                with self.server_library():
+                    return server.water_places('Inventory', limit=50, near=near)
+            finally:
+                map_sets.close_all(self.lib)
+                for path in paths:
+                    path.unlink()
+        for indexed, count in ((False,305),(True,6005)):
+            with self.subTest(indexed=indexed):
+                rows = [(i+1,'lake',f'Zulu Inventory Lake {i:04}',39,-95,'{}','water',str(i)) for i in range(count)]
+                rows.append((count+1,'lake','Alpha Inventory Lake',39,-95,'{}','water','last'))
+                combined = snapshot([rows], indexed)
+                self.assertEqual(combined[0]['name'], 'Alpha Inventory Lake')
+                self.assertEqual(snapshot([rows[::3],rows[1::3],rows[2::3]], indexed), combined)
+        rows[-1] = (count+1,'lake','ZZZ Inventory Lake',40,-95,'{}','water','last')
+        combined = snapshot([rows], near=(40,-95))
+        self.assertEqual(combined[0]['name'], 'ZZZ Inventory Lake')
+        self.assertEqual(snapshot([rows[::3],rows[1::3],rows[2::3]], near=(40,-95)), combined)
+
+    def test_r8_members_cap_uses_distance_date_then_content(self):
+        import server
+        from engine import map_sets
+        from contextlib import closing
+        for kind in ('hospital','mineral','fish_stocking'):
+            with self.subTest(kind=kind):
+                geo = self.lib / 'derived/geo/maps/alpha/derived/geo'
+                rows = [(i+1,kind,f'Alpha {i:04}',39,-94.98,'{}','survey',str(i)) for i in range(2100)]
+                rows.append((9999,kind,'Zulu nearest',39,-95,'{}','survey','last'))
+                path = geo / 'national.sqlite' if kind == 'hospital' else None
+                try:
+                    if path:
+                        with closing(sqlite3.connect(path)) as db:
+                            db.execute('CREATE TABLE poi(id INTEGER PRIMARY KEY,cls,name,lon,lat)')
+                            db.executemany('INSERT INTO poi VALUES (?,?,?,?,?)',[(r[0],r[1],r[2],r[4],r[3]) for r in rows])
+                            db.commit()
+                    else:
+                        path = self.resource_fixture('alpha', rows)
+                    with self.server_library():
+                        result = server.members(-96,38,-94,40,[kind],39,-95)
+                    self.assertEqual(result['items'][0]['name'], 'Zulu nearest')
+                    self.assertEqual(result['items'][0]['km'], 0)
+                    self.assertTrue(result['capped'])
+                finally:
+                    map_sets.close_all(self.lib)
+                    path.unlink()
+        # Within a rounded-distance bucket newest stocking precedes content.
+        rows = [(i+1,'fish_stocking',f'Alpha {i:04}',39,-95,
+                 '{"WeekOfPlantStart":"2020-01-01"}','survey',str(i)) for i in range(2100)]
+        rows.append((9999,'fish_stocking','Zulu newest',39,-94.999999,
+                     '{"WeekOfPlantStart":"2026-01-01"}','survey','last'))
+        path = self.resource_fixture('alpha', rows)
+        with self.server_library():
+            self.assertEqual(server.members(-96,38,-94,40,['fish_stocking'],39,-95)['items'][0]['name'], 'Zulu newest')
+
+    def test_r8_dense_resources_do_not_build_window_or_row_json_keys(self):
+        import server
+        from engine import map_sets
+        from unittest import mock
+        self.dense_fixture(count=1000)
+        sql = []
+        rows = map_sets._ReadOnly.rows
+        def record(db, statement, *args, **kwargs):
+            sql.append(statement.upper())
+            return rows(db, statement, *args, **kwargs)
+        with self.server_library(), mock.patch.object(map_sets._ReadOnly,'rows',record), \
+                mock.patch.object(server.json,'dumps',wraps=json.dumps) as dumps:
+            self.assertEqual(server.resource_view(-96,38,-94,40,8,['mineral'])['records'],1000)
+            server._pins.cache_clear()
+            self.assertEqual(server.pins(-96,38,-94,40,8,['mineral'])['sites'],1000)
+            self.assertEqual(len(server.resource_near(39,-95,'mineral',8)),8)
+            native = server.members(-96,38,-94,40,['mineral'],39,-95)
+            self.assertEqual(native['total'],1000)
+            # SQLite math functions are optional in packaged Python builds.
+            for db,where,args in server._resource_queries(-96,38,-94,40,['mineral']):
+                setattr(db,'map_math',False)
+            self.assertEqual(server.members(-96,38,-94,40,['mineral'],39,-95),native)
+        self.assertFalse(any('ROW_NUMBER() OVER' in q or 'FIRST_VALUE(' in q for q in sql),
+                         'resource queries sort full windows to select representatives')
+        self.assertLess(dumps.call_count,50,'content ordering serializes every member row')
+
+    def test_r8_address_representative_precedes_local_cap(self):
+        import server
+        from contextlib import closing
+        from engine import map_sets, address_search
+        def snapshot(partitions):
+            paths = []
+            try:
+                for name, zips in zip(('alpha', 'beta'), partitions):
+                    geo = self.lib / 'derived/geo/maps' / name / 'derived/geo'
+                    path = geo / 'addresses.sqlite'
+                    paths.append(path)
+                    with closing(sqlite3.connect(path)) as db:
+                        db.execute('CREATE TABLE addr(num,street,city,state,zip,lat,lon,norm)')
+                        db.executemany('INSERT INTO addr VALUES (?,?,?,?,?,?,?,?)',
+                            [('12','Cedar Street','Inventory','KS',z,39,-95,
+                              address_search.normalize('Cedar Street')) for z in zips])
+                        db.commit()
+                self.registry({name:{} for name in ('alpha','beta')[:len(partitions)]})
+                with self.server_library():
+                    return server.places('12 Cedar', limit=1, near=(39,-95))
+            finally:
+                map_sets.close_all(self.lib)
+                for path in paths:
+                    path.unlink()
+        combined = snapshot([['99999'] * 30 + ['00000']])
+        self.assertEqual(combined[0]['detail'], 'Inventory, KS, 00000')
+        self.assertEqual(snapshot([['99999'] * 30, ['00000']]), combined)
+
     def test_search_rank_ties_choose_content_before_limit(self):
         # R7-ACCEPT-04: equal effective rank used to retain map/row discovery order.
         rows = [(1,'Zulu','Town','Inventory B',39,-95,1,'survey'),
