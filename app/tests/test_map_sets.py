@@ -564,6 +564,36 @@ class MapSetsTest(unittest.TestCase):
                 self.assertEqual(snapshot['members']['total'], 1)
                 self.assertEqual(len(snapshot['nearest'][kind]), 1)
 
+    def test_r9_members_empty_and_invalid_detail_matches_legacy_parser(self):
+        import server
+        from engine import map_sets
+        for raw in (None, '', '{}', '   ', '{invalid'):
+            with self.subTest(detail=raw):
+                path = self.resource_fixture('alpha', [(1,'mineral','Mine',39,-95,raw,'survey','id')])
+                try:
+                    with self.server_library():
+                        if raw in ('   ', '{invalid'):
+                            with self.assertRaises(json.JSONDecodeError):
+                                server.members(-96,38,-94,40,['mineral'],39,-95)
+                        else:
+                            result = server.members(-96,38,-94,40,['mineral'],39,-95)
+                            self.assertEqual(result['total'], 1)
+                            self.assertEqual(result['items'][0]['detail'], {})
+                finally:
+                    map_sets.close_all(self.lib)
+                    path.unlink()
+
+    def test_r9_places_display_cap_boundaries(self):
+        # A raw prefix full of one display key must not hide Zulu.
+        for count in (199, 200, 201):
+            rows = [(1,'Zulu Inventory','Town','Inventory',39,-95,1,'survey')]
+            rows += [(i+2,'Alpha Inventory','Town',f'Inventory {i:04}',39,-95,1,'survey')
+                     for i in range(count-1)]
+            with self.subTest(count=count):
+                combined = self.place_snapshot([rows], limit=20)
+                self.assertEqual([r['name'] for r in combined], ['Alpha Inventory','Zulu Inventory'])
+                self.assertEqual(self.place_snapshot([rows[::3],rows[1::3],rows[2::3]], limit=20), combined)
+
     def test_r8_places_cap_uses_final_rank_then_content(self):
         rows = [(i+1,f'Zulu {i:03}','Town','Inventory',39,-95,1,'survey') for i in range(205)]
         rows.append((999,'Alpha 000','Town','Inventory',39,-95,1,'survey'))
@@ -576,6 +606,56 @@ class MapSetsTest(unittest.TestCase):
         combined = self.place_snapshot([rows])
         self.assertEqual(combined[0]['name'], 'Alpha 000')
         self.assertEqual(self.place_snapshot([rows[::2],rows[1::2]]), combined)
+
+    def water_snapshot(self, partitions, indexed=False, limit=20):
+        import server
+        from contextlib import closing
+        from engine import map_sets
+        paths = []
+        try:
+            for name, rows in zip(('alpha','beta','gamma'), partitions):
+                paths.append(self.resource_fixture(name, rows, water=True))
+                if indexed:
+                    with closing(sqlite3.connect(paths[-1])) as db:
+                        db.execute('CREATE VIRTUAL TABLE water_fts USING fts5(name)')
+                        db.executemany('INSERT INTO water_fts(rowid,name) VALUES (?,?)', [(r[0],r[2]) for r in rows])
+                        db.commit()
+            self.registry({n:{} for n in ('alpha','beta','gamma')[:len(partitions)]})
+            with self.server_library():
+                return server.water_places('Inventory', limit=limit, near=(39,-95))
+        finally:
+            map_sets.close_all(self.lib)
+            for path in paths:
+                path.unlink()
+
+    def test_r9_water_display_cap_boundaries(self):
+        for indexed, cap in ((False,300),(True,6000)):
+            for count in (cap-1,cap,cap+1):
+                rows = [(1,'lake','Zulu Inventory Lake',39,-95,'{}','survey','z')]
+                rows += [(i+2,'lake','Alpha Inventory Lake',39,-95,json.dumps({'state':str(i)}),'survey',str(i))
+                         for i in range(count-1)]
+                with self.subTest(indexed=indexed,count=count):
+                    combined = self.water_snapshot([rows], indexed)
+                    self.assertEqual([r['name'] for r in combined], ['Alpha Inventory Lake','Zulu Inventory Lake'])
+                    self.assertEqual(self.water_snapshot([rows[::3],rows[1::3],rows[2::3]], indexed), combined)
+                    if not indexed:
+                        self.assertEqual(self.water_snapshot([rows], True), combined)
+
+    def test_r9_water_builds_each_candidate_once(self):
+        import server
+        from unittest import mock
+        rows = [(i+1,'lake',f'Inventory Lake {i:04}',39,-95,'{}','survey',str(i)) for i in range(350)]
+        loads = json.loads
+        for indexed in (False,True):
+            calls = []
+            def counted(raw, *args, **kwargs):
+                if raw == '{}':
+                    calls.append(raw)
+                return loads(raw, *args, **kwargs)
+            with self.subTest(indexed=indexed), mock.patch.object(server.json,'loads',side_effect=counted):
+                result = self.water_snapshot([rows], indexed)
+                self.assertEqual(len(result),20)
+                self.assertLessEqual(len(calls),len(rows),'SQL ranking rebuilds each water candidate')
 
     def test_r8_water_cap_uses_score_then_content(self):
         import server
@@ -608,6 +688,107 @@ class MapSetsTest(unittest.TestCase):
         combined = snapshot([rows], near=(40,-95))
         self.assertEqual(combined[0]['name'], 'ZZZ Inventory Lake')
         self.assertEqual(snapshot([rows[::3],rows[1::3],rows[2::3]], near=(40,-95)), combined)
+
+    def test_r9_members_display_cap_boundaries(self):
+        # Named-service display dedup is proximity-based, not resource identity.
+        # The late distinct clinic must survive a raw prefix of repeated clinics.
+        for count in (1999,2000,2001):
+            rows = [(1,'hospital','Zulu clinic',39.0006,-95,'{}','survey','z')]
+            rows += [(i+2,'hospital','Alpha clinic',39+i*.0000002,-95,'{}','survey',str(i)) for i in range(count-1)]
+            args = ((-96,38,-94,40),(39,-95),['hospital'])
+            with self.subTest(count=count):
+                combined = self.split_inventory_snapshot([rows],*args,nearest_limit=1)
+                self.assertEqual({r['name'] for r in combined['members']['items']},{'Alpha clinic','Zulu clinic'})
+                self.assertEqual(combined['members']['total'],2)
+                split = self.split_inventory_snapshot([rows[::3],rows[1::3],rows[2::3]],*args,nearest_limit=1)
+                self.assertEqual(split['members'],combined['members'])
+
+    def test_r9_resource_member_identity_cap_boundaries(self):
+        for count in (1999,2000,2001):
+            rows = [(1,'mineral','Alpha mine',39,-95,'{}','survey','same'),
+                    (2,'mineral','Alpha mine',39,-95,'{"Inventory":1}','survey','same')]
+            rows += [(i+3,'mineral',f'Mine {i:04}',39,-95,'{}','survey',str(i)) for i in range(count-2)]
+            args = ((-96,38,-94,40),(39,-95),['mineral'])
+            with self.subTest(count=count):
+                combined = self.split_inventory_snapshot([rows],*args,nearest_limit=1,member_limit=2000)['members']
+                self.assertEqual(combined['total'],count-1)
+                self.assertEqual({r['name'] for r in combined['items']},
+                                 {'Alpha mine'} | {f'Mine {i:04}' for i in range(count-2)})
+                self.assertEqual(self.split_inventory_snapshot([rows[::3],rows[1::3],rows[2::3]],*args,
+                                                             nearest_limit=1,member_limit=2000)['members'],combined)
+
+    def test_r9_unique_member_names_keep_bounded_row_transfer(self):
+        import server
+        from unittest import mock
+        self.dense_fixture(count=10000)
+        query_rows = server._query_rows
+        transferred = []
+        def record(db,sql,args):
+            for row in query_rows(db,sql,args):
+                if sql.startswith('SELECT cls,name,lon,lat,'):
+                    transferred.append(row)
+                yield row
+        with self.server_library(), mock.patch.object(server,'_query_rows',record):
+            self.assertEqual(server.members(-96,38,-94,40,['hospital'],39,-95)['total'],2000)
+        self.assertLessEqual(len(transferred),2001,
+                             'unique names cannot display-collapse; do not spill/transfer the full inventory')
+
+    def test_r9_members_round_distance_once_before_map_merge(self):
+        import server
+        from engine import map_sets
+        from unittest import mock
+        for part,name in enumerate(('alpha','beta')):
+            self.resource_fixture(name,[(i+1,'mineral',f'Mine {part}-{i}',39,-95,'{}','survey',f'{part}-{i}')
+                                        for i in range(100)])
+        original = map_sets._ReadOnly.create_function
+        rounds = []
+        def register(db,name,n,func,*args,**kwargs):
+            callback = func
+            if name == 'member_round':
+                def rounded(km):
+                    rounds.append(km)
+                    return func(km)
+                callback = rounded
+            return original(db,name,n,callback,*args,**kwargs)
+        from contextlib import contextmanager
+        group_store = server._group_store
+        class Store:
+            def __init__(self,db):
+                self.db = db
+            def __getattr__(self,name):
+                return getattr(self.db,name)
+            def create_function(self,name,n,func,*args,**kwargs):
+                callback = func
+                if name == 'member_round':
+                    def rounded(km):
+                        rounds.append(km)
+                        return func(km)
+                    callback = rounded
+                return self.db.create_function(name,n,callback,*args,**kwargs)
+        @contextmanager
+        def merged_store():
+            with group_store() as db:
+                yield Store(db)
+        with self.server_library(), mock.patch.object(map_sets._ReadOnly,'create_function',register), \
+                mock.patch.object(server,'_group_store',merged_store):
+            self.assertEqual(server.members(-96,38,-94,40,['mineral'],39,-95)['total'],200)
+        self.assertEqual(len(rounds),200)
+
+    def test_r9_nearest_overlap_does_not_execute_a_wrapped_select_per_row(self):
+        import server
+        from engine import map_sets
+        from unittest import mock
+        for name in ('alpha','beta'):
+            self.resource_fixture(name,[(1,'mineral','Mine',39,-95,'{}','survey','same')])
+        original = map_sets._ReadOnly.execute
+        statements = []
+        def record(db,sql,*args,**kwargs):
+            statements.append(sql)
+            return original(db,sql,*args,**kwargs)
+        with self.server_library(), mock.patch.object(map_sets._ReadOnly,'execute',record):
+            self.assertEqual(len(server.resource_near(39,-95,'mineral',8)),1)
+        self.assertFalse(any('SELECT other_resource(' in sql for sql in statements),
+                         'overlap already has a Python callback; do not execute it through another read gate')
 
     def test_r8_members_cap_uses_distance_date_then_content(self):
         import server
@@ -669,6 +850,64 @@ class MapSetsTest(unittest.TestCase):
         self.assertFalse(any('ROW_NUMBER() OVER' in q or 'FIRST_VALUE(' in q for q in sql),
                          'resource queries sort full windows to select representatives')
         self.assertLess(dumps.call_count,50,'content ordering serializes every member row')
+
+    def address_snapshot(self, partitions, query, german=False):
+        import server
+        from contextlib import closing
+        from engine import map_sets
+        paths = []
+        try:
+            for name, rows in zip(('alpha','beta','gamma'), partitions):
+                geo = self.lib / 'derived/geo/maps' / name / 'derived/geo'
+                geo.mkdir(parents=True,exist_ok=True)
+                (geo.parents[1] / 'map-set.json').write_text(json.dumps({'name':name}),encoding='utf-8')
+                path = geo / ('addresses/DE.sqlite' if german else 'addresses.sqlite')
+                path.parent.mkdir(parents=True,exist_ok=True)
+                paths.append(path)
+                with closing(sqlite3.connect(path)) as db:
+                    db.execute('CREATE TABLE addr(num,street,city,state,zip,lat,lon,norm' + (',district)' if german else ')'))
+                    if german:
+                        db.executescript("CREATE TABLE meta(key,value); INSERT INTO meta VALUES ('norm','de-1'),('source','Berlin open data')")
+                    db.executemany('INSERT INTO addr VALUES (' + ','.join('?' * (9 if german else 8)) + ')',rows)
+                    db.commit()
+            self.registry({n:{} for n in ('alpha','beta','gamma')[:len(partitions)]})
+            with self.server_library():
+                return server.places(query,limit=8,near=(52.5,13.4))
+        finally:
+            map_sets.close_all(self.lib)
+            for path in paths:
+                path.unlink()
+
+    def test_r9_address_display_cap_boundaries(self):
+        from engine import address_search
+        for german, cap in ((False,24),(True,500)):
+            street = 'Lindenstraße' if german else 'Cedar Street'
+            norm = address_search.normalize_de(street) if german else address_search.normalize(street)
+            for qualified in (False,True):
+                query = ('Lindenstraße 12' if german else '12 Cedar') + (' Zielstadt' if qualified else '')
+                for count in (cap-1,cap,cap+1):
+                    target = ('12',street,'Zielstadt','BE','10117',52.9,13.4,norm)
+                    other = ('12',street,'Andere Stadt','BE','10117',52.5,13.4,norm)
+                    rows = [target + (('Mitte',) if german else ())]
+                    rows += [other + (('Andere',) if german else ())] * (count-1)
+                    with self.subTest(german=german,qualified=qualified,count=count):
+                        combined = self.address_snapshot([rows],query,german)
+                        self.assertEqual(len(combined),1 if qualified else 2)
+                        self.assertEqual(combined[-1]['lat'],52.9)
+                        self.assertEqual(self.address_snapshot([rows[::3],rows[1::3],rows[2::3]],query,german),combined)
+
+    def test_r9_german_qualifier_precedes_nearer_unrelated_addresses(self):
+        from engine import address_search
+        norm = address_search.normalize_de('Lindenstraße')
+        rows = [('12','Lindenstraße','Zielstadt','BE','10117',52.9,13.4,norm,'Mitte')]
+        rows += [('12','Lindenstraße','Andere Stadt','BE','10117',52.5+i*.000001,13.4,norm,'Andere') for i in range(500)]
+        for q in ('Lindenstraße 12 Zielstadt','12 Lindenstraße Zielstadt',
+                  'Lindenstraße 12 10117 Zielstadt','Lindenstraße 12 Mitte'):
+            with self.subTest(query=q):
+                combined = self.address_snapshot([rows],q,True)
+                self.assertEqual(len(combined),1)
+                self.assertEqual(combined[0]['detail'],'10117 Zielstadt-Mitte')
+                self.assertEqual(self.address_snapshot([rows[::3],rows[1::3],rows[2::3]],q,True),combined)
 
     def test_r8_address_representative_precedes_local_cap(self):
         import server
