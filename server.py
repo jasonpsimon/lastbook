@@ -1176,7 +1176,26 @@ def _service_queries(west, south, east, north, kinds):
             previous.append((index,db,dedupe))
 
 
-def _resource_queries(west, south, east, north, kinds):
+class _ResourceRepresentative:
+    """Single-pass content minimum. Serialize only the completed group."""
+    def __init__(self):
+        self.best = None
+
+    def step(self, *content):
+        if self.best is not None:
+            try:
+                if content >= self.best:
+                    return
+            except TypeError:  # SQLite's mixed NULL/number/text ordering
+                if _content_order(content) >= _content_order(self.best):
+                    return
+        self.best = content
+
+    def finalize(self):
+        return json.dumps(self.best)
+
+
+def _resource_queries(west, south, east, north, kinds, overlap=True):
     if not kinds:
         return
     dbs = [db for path in resource_dbs(kinds)
@@ -1186,22 +1205,31 @@ def _resource_queries(west, south, east, north, kinds):
               'AND r.kind IN (%s)' % ','.join('?' * len(kinds)))
     args = (west,east,south,north,*kinds)
     for index, db in enumerate(dbs):
+        db.create_function('resource_coord', 1, lambda value: round(value, 7), deterministic=True)
+        # Register once on the leased connection; never retain an untracked handle.
+        if not getattr(db, 'resource_aggregates', False):
+            with db.cursor('SELECT 1') as cursor:
+                cursor.fetchall()
+                cursor.connection.create_aggregate('resource_representative',7,_ResourceRepresentative)
+            setattr(db, 'resource_aggregates', True)
         def duplicate(id_, source, source_id, kind, name, lat, lon, detail, index=index):
-            current = _content_order((name,kind,lat,lon,source,source_id,detail))
             for i, old in enumerate(dbs):
                 if i == index:
                     continue
                 if source_id not in (None, ''):
                     sql, identity = 'r.source IS ? AND r.source_id IS ?', (source,source_id)
                     row = next(_query_rows(old,'SELECT r.id,r.kind,r.name,r.lat,r.lon,r.detail,r.source,r.source_id '
-                                           + bounds + ' AND ' + sql + ' ORDER BY ' + _RESOURCE_ORDER_SQL + ' LIMIT ?',
+                                           + bounds.replace('spatial s CROSS JOIN resource r', 'resource r JOIN spatial s') + ' AND ' + sql + ' ORDER BY ' + _RESOURCE_ORDER_SQL + ' LIMIT ?',
                                            (*args,*identity,1)),None)
-                    if row and (_resource_order(row) < current or _resource_order(row) == current and i < index):
-                        return 1
+                    if row:
+                        current = _content_order((name,kind,lat,lon,source,source_id,detail))
+                        previous = _resource_order(row)
+                        if previous < current or previous == current and i < index:
+                            return 1
                 elif i < index:
-                    sql = ('r.kind IS ? AND r.name IS ? AND r.lat=? AND r.lon=? AND r.detail IS ? '
+                    sql = ('r.kind IS ? AND r.name IS ? AND resource_coord(r.lat)=? AND resource_coord(r.lon)=? AND r.detail IS ? '
                            'AND r.source IS ? AND r.source_id IS ?')
-                    values = (*args,kind,name,lat,lon,detail,source,source_id)
+                    values = (*args,kind,name,round(lat,7),round(lon,7),detail,source,source_id)
                     copies = next(_query_rows(old,'SELECT COUNT(*) ' + bounds + ' AND ' + sql,values),(0,))[0]
                     if copies:
                         ordinal = next(_query_rows(dbs[index],'SELECT COUNT(*) ' + bounds + ' AND ' + sql
@@ -1212,11 +1240,21 @@ def _resource_queries(west, south, east, north, kinds):
         db.create_function('other_resource', 8, duplicate)
         # Filter first. Source keys identify records; absent keys retain local
         # multiplicity. Choose the same content representative locally/globally.
-        where = ('FROM (SELECT r.*,ROW_NUMBER() OVER (PARTITION BY r.source,r.source_id,'
-                 "CASE WHEN r.source_id IS NULL OR r.source_id='' THEN r.id END ORDER BY "
-                 + _RESOURCE_ORDER_SQL + ') AS identity_row ' + bounds + ') r WHERE identity_row=1'
-                 + (' AND other_resource(r.id,r.source,r.source_id,r.kind,r.name,r.lat,r.lon,r.detail)=0' if len(dbs)>1 else ''))
-        yield db, where, args
+        # Only duplicated source keys need a representative lookup. The usual
+        # unique-key inventory avoids copying/grouping every full resource row.
+        candidates = bounds.replace('r.', 'candidate.').replace('s.', 'cs.')
+        candidates = candidates.replace('spatial s CROSS JOIN resource r ', 'resource candidate JOIN spatial cs ')
+        duplicates = ('SELECT r.source,r.source_id ' + bounds +
+                      " AND r.source_id IS NOT NULL AND r.source_id!='' "
+                      'GROUP BY r.source,r.source_id HAVING COUNT(*)>1')
+        where = (bounds + ' AND NOT EXISTS (SELECT 1 FROM (' + duplicates + ') identity '
+                 'WHERE identity.source IS r.source AND identity.source_id IS r.source_id '
+                 'AND r.id!=(SELECT candidate.id ' + candidates + ' AND candidate.source IS identity.source '
+                 'AND candidate.source_id IS identity.source_id ORDER BY '
+                 + _RESOURCE_ORDER_SQL.replace('r.', 'candidate.') + ' LIMIT 1))'
+                 + (' AND other_resource(r.id,r.source,r.source_id,r.kind,r.name,r.lat,r.lon,r.detail)=0'
+                    if overlap and len(dbs)>1 else ''))
+        yield db, where, (*args,*args,*args)
 
 
 def _content_order(values):
@@ -1228,7 +1266,7 @@ def _content_order(values):
 
 def _place_order(row):
     return _content_order((row.get('name'),row.get('cls',row.get('kind')),row.get('lat'),row.get('lon'),
-                           row.get('source'),row.get('source_id'),json.dumps(row,sort_keys=True)))
+                           row.get('source'),row.get('source_id'),row.get('detail')))
 
 
 def _resource_order(row):
@@ -1238,19 +1276,55 @@ def _resource_order(row):
 _RESOURCE_ORDER_SQL = 'r.name,r.kind,r.lat,r.lon,r.source,r.source_id,r.detail'
 
 
-def _ranked_rows(queries, columns, coordinates, nearest=None, limit=2000):
+def _distance_from(lat, lon):
+    # Candidate ranking needs kilometres, not the bearing/name of every row.
+    p1 = math.radians(lat)
+    cosine = math.cos(p1)
+    def distance(y, x):
+        p2 = math.radians(y)
+        a = math.sin((p2-p1)/2)**2 + cosine*math.cos(p2)*math.sin(math.radians(x-lon)/2)**2
+        return 2*6371*math.asin(math.sqrt(a))
+    return distance
+
+
+def _distance_sql(db, coordinates, centre):
+    """Native SQLite math when present, the same kilometre formula otherwise."""
+    native = getattr(db, 'map_math', None)
+    if native is None:
+        try:
+            db.execute('SELECT sin(0),pow(1,2),radians(0)').fetchone()
+            native = True
+        except sqlite3.OperationalError:
+            native = False
+        setattr(db, 'map_math', native)
+    if not native:
+        db.create_function('map_km',2,_distance_from(*centre),deterministic=True)
+        return 'map_km(' + coordinates + ')'
+    y, x = coordinates.split(',')
+    lat, lon = centre
+    p1, cosine = math.radians(lat), math.cos(math.radians(lat))
+    return (f'(12742*asin(sqrt(pow(sin((radians({y})-({p1!r}))/2),2)+'
+            f'({cosine!r})*cos(radians({y}))*pow(sin(radians({x}-({lon!r}))/2),2))))')
+
+
+def _ranked_rows(queries, columns, coordinates, nearest=None, limit=2000, member_at=None, defer_overlap=False):
     out = _MapRows()
     if nearest is not None:
         import heapq
         lat, lon = nearest
         def ranked(db, where, args):
-            db.create_function('map_distance', 2, lambda y,x: haversine(lat,lon,y,x)[0], deterministic=True)
+            db.create_function('map_distance', 2, _distance_from(lat,lon), deterministic=True)
             take, offset = max(64,limit*4), 0
             while True:
                 batch = list(_query_rows(db, 'SELECT ' + columns + ',map_distance(' + coordinates + ') '
                                          + where + ' ORDER BY map_distance(' + coordinates + '),' + _RESOURCE_ORDER_SQL + ' LIMIT ? OFFSET ?',
                                          (*args,take,offset)))
                 for row in batch:
+                    if defer_overlap and len(sources)>1:
+                        id_,kind,name,y,x,detail,source,source_id = row[:-1]
+                        if db.execute('SELECT other_resource(?,?,?,?,?,?,?,?)',
+                                      (id_,source,source_id,kind,name,y,x,detail)).fetchone()[0]:
+                            continue
                     yield row[-1],_resource_order(row[:-1]),row[:-1]
                 if len(batch) < take:
                     return
@@ -1258,7 +1332,8 @@ def _ranked_rows(queries, columns, coordinates, nearest=None, limit=2000):
         # Consume discovery before starting streams so each source's overlap
         # callback is installed. Keep fetching until the global display limit,
         # not a prefix full of duplicate stocking records, has been filled.
-        streams = [ranked(db,where,args) for db,where,args in queries]
+        sources = list(queries)
+        streams = [ranked(db,where,args) for db,where,args in sources]
         fish = set()
         for _,_,row in heapq.merge(*streams, key=lambda item: item[:2]):
             if row[1] == 'fish_stocking':
@@ -1275,26 +1350,45 @@ def _ranked_rows(queries, columns, coordinates, nearest=None, limit=2000):
     resource = columns.startswith('r.id,')
     order = _RESOURCE_ORDER_SQL if resource else 'name,cls,lat,lon'
     positions = (2,1,3,4,6,7,5) if resource else (1,0,3,2)
-    fields = ','.join('c%d' % i for i in range(len(columns.split(','))))
-    with _group_store() as store:
-        store.execute('CREATE TABLE members(' + fields + ')')
+    count = len(columns.split(','))
+    fields = ','.join('c%d' % i for i in range(count + (2 if member_at is not None else 0)))
+    merged_order = ','.join('c%d' % i for i in positions)
+    if member_at is not None:
+        merged_order = f'member_round(c{count}),c{count+1} DESC,' + merged_order
+    from contextlib import ExitStack
+    first, store = None, None
+    with ExitStack() as stack:
+        insert = 'INSERT INTO members VALUES (' + ','.join('?' * len(fields.split(','))) + ')'
         for db, where, args in queries:
-            # Each source's best limit+1 rows suffice for the global prefix.
-            # Consume while its overlap callback's spill store is still open.
-            rows = _query_rows(db,'SELECT ' + columns + ' ' + where + ' ORDER BY ' + order + ' LIMIT ?',
-                               (*args,limit+1))
-            store.executemany('INSERT INTO members VALUES (' + ','.join('?' * len(columns.split(','))) + ')',rows)
-        rows = store.execute('SELECT * FROM members ORDER BY ' + ','.join('c%d' % i for i in positions)
-                             + ' LIMIT ?', (limit+1,)).fetchall()
+            selected, local_order = columns, order
+            if member_at is not None:
+                km = _distance_sql(db,coordinates,member_at)
+                date = "COALESCE(CAST(NULLIF(json_extract(r.detail,'$.WeekOfPlantStart'),0) AS TEXT),'')" if resource else "''"
+                selected += ',member_round(' + km + ') AS member_km,' + date + ' AS member_date'
+                db.create_function('member_round',1,lambda km: round(km,3),deterministic=True)
+                local_order = 'member_km,member_date DESC,' + order
+            batch = list(_query_rows(db,'SELECT ' + selected + ' ' + where + ' ORDER BY ' + local_order + ' LIMIT ?',
+                                     (*args,limit+1)))
+            if first is None:
+                first = batch
+                continue
+            if store is None:
+                store = stack.enter_context(_group_store())
+                store.execute('CREATE TABLE members(' + fields + ')')
+                store.create_function('member_round',1,lambda km: round(km,3),deterministic=True)
+                store.executemany(insert,first)
+            store.executemany(insert,batch)
+        rows = (store.execute('SELECT * FROM members ORDER BY ' + merged_order + ' LIMIT ?', (limit+1,)).fetchall()
+                if store is not None else first or [])
     out.extend(rows[:limit])
     out.capped = len(rows) > limit
     return out
 
 
-def _resource_rows(west, south, east, north, kinds, nearest=None, limit=2000):
-    return _ranked_rows(_resource_queries(west,south,east,north,kinds),
+def _resource_rows(west, south, east, north, kinds, nearest=None, limit=2000, member_at=None):
+    return _ranked_rows(_resource_queries(west,south,east,north,kinds,overlap=nearest is None),
                         'r.id,r.kind,r.name,r.lat,r.lon,r.detail,r.source,r.source_id',
-                        'r.lat,r.lon', nearest, limit)
+                        'r.lat,r.lon', nearest, limit, member_at, defer_overlap=nearest is not None)
 
 
 @contextmanager
@@ -1329,12 +1423,10 @@ def _resource_group_sources(west, south, east, north, kinds, cx, cy, crop_grid=T
             cells = ('SELECT r.*,CAST((r.lon+180)/(?*(' + g + ')) AS INT) AS gx,'
                      'CAST((r.lat+90)/(?*(' + g + ')) AS INT) AS gy,'
                      "CASE WHEN r.kind='fish_stocking' THEN quote(r.name) ELSE '' END AS site " + where)
-            representative = 'json_array(r.name,r.kind,r.lat,r.lon,r.source,r.source_id,r.detail)'
             sql = ('SELECT kind,COUNT(*),AVG(lat),AVG(lon),MIN(lon),MAX(lon),MIN(lat),MAX(lat),'
-                   "CASE WHEN kind='fish_stocking' THEN 1 ELSE COUNT(*) END,gx,gy,site,MAX(rep) "
-                   'FROM (SELECT r.*,FIRST_VALUE(' + representative + ') OVER ('
-                   'PARTITION BY r.kind,gx,gy,site ORDER BY ' + _RESOURCE_ORDER_SQL + ') AS rep '
-                   'FROM (' + cells + ') r) GROUP BY kind,gx,gy,site')
+                   "CASE WHEN kind='fish_stocking' THEN 1 ELSE COUNT(*) END,gx,gy,site,"
+                   'resource_representative(' + _RESOURCE_ORDER_SQL + ') '
+                   'FROM (' + cells + ') r GROUP BY kind,gx,gy,site')
             grid = (cx,cx,cy,cx) if crop_grid else (cx,cy)
             for k,n,lat,lon,x0,x1,y0,y1,sites,x,y,site,rep in _query_rows(db,sql,(*grid,*args)):
                 saved = store.execute('SELECT rep FROM sites WHERE k=? AND x=? AND y=? AND site=?',
@@ -1347,10 +1439,10 @@ def _resource_group_sources(west, south, east, north, kinds, cx, cy, crop_grid=T
                               'lat=lat+excluded.lat,lon=lon+excluded.lon,x0=MIN(x0,excluded.x0),'
                               'x1=MAX(x1,excluded.x1),y0=MIN(y0,excluded.y0),y1=MAX(y1,excluded.y1),rep=excluded.rep',
                               (k,x,y,site,n,sites,lat*n,lon*n,x0,x1,y0,y1,rep))
-        order = ','.join("json_extract(rep,'$[%d]')" % i for i in range(7))
+        store.create_aggregate('resource_representative',7,_ResourceRepresentative)
+        content = ','.join("json_extract(rep,'$[%d]')" % i for i in range(7))
         sql = ('SELECT k,SUM(n),SUM(lat)/SUM(n),SUM(lon)/SUM(n),MIN(x0),MAX(x1),MIN(y0),MAX(y1),'
-               'MAX(representative),SUM(sites) FROM (SELECT *,FIRST_VALUE(rep) OVER ('
-               'PARTITION BY k,x,y ORDER BY ' + order + ') AS representative FROM sites) GROUP BY k,x,y')
+               'resource_representative(' + content + '),SUM(sites) FROM sites GROUP BY k,x,y')
         for k,n,lat,lon,x0,x1,y0,y1,rep,sites in store.execute(sql):
             name,_,_,_,source,_,detail = json.loads(rep)
             if lon < -180 or lon > 180:
@@ -1505,12 +1597,12 @@ def _nearest_services(west, south, east, north, kinds, nearest, limit):
     return out
 
 
-def _service_rows(west, south, east, north, kinds, nearest=None, limit=2000):
+def _service_rows(west, south, east, north, kinds, nearest=None, limit=2000, member_at=None):
     """Preserve local multiplicity; match exact rounded POI content across sets."""
     if nearest is not None and kinds:
         return _nearest_services(west,south,east,north,kinds,nearest,limit)
     return _ranked_rows(_service_queries(west,south,east,north,kinds),
-                        'cls,name,lon,lat', 'lat,lon', nearest, limit)
+                        'cls,name,lon,lat', 'lat,lon', nearest, limit, member_at)
 
 
 def pins(west, south, east, north, zoom, kinds):
@@ -1593,24 +1685,41 @@ def members(west, south, east, north, kinds, lat, lon, limit=60):
     """Individual records inside a cluster's bounds, nearest to its centre first."""
     services = [k for k in kinds if k in HELP and k not in RESOURCE_KINDS]
     resources = [k for k in kinds if k in RESOURCE_KINDS]
-    rows = []
     eps = 1e-4  # the R-tree keeps float32 bounds (~1e-5° error)
-    service_rows = _service_rows(west-eps,south-eps,east+eps,north+eps,services)
-    resource_rows = _resource_rows(west-eps,south-eps,east+eps,north+eps,resources)
+    service_rows = _service_rows(west-eps,south-eps,east+eps,north+eps,services,member_at=(lat,lon))
+    resource_rows = _resource_rows(west-eps,south-eps,east+eps,north+eps,resources,member_at=(lat,lon))
     capped = service_rows.capped or resource_rows.capped
-    rows += [{'cls': c, 'label': HELP.get(c, c), 'name': n or '', 'lon': x, 'lat': y, 'summary': '', 'detail': {}, 'source': ''}
-             for c, n, x, y in service_rows]
-    for id_, k, n, y, x, d, src, source_id in resource_rows:
-        detail = json.loads(d or '{}')
-        rows.append({'cls': k, 'label': HELP[k], 'name': n or '', 'lat': y, 'lon': x, 'detail': detail,
-                     'summary': _resource_summary(k, detail), 'source': src or ''})
-    rows.sort(key=_place_order)  # content decides distance/date ties and named representatives
-    rows = [r for r in rows if r['cls'] in RESOURCE_KINDS] + dedupe_named([r for r in rows if r['cls'] not in RESOURCE_KINDS])
-    for r in rows:
-        r['km'], r['dir'] = haversine(lat, lon, r['lat'], r['lon'])
-    rows.sort(key=lambda r: str(r['detail'].get('WeekOfPlantStart') or ''), reverse=True)  # newest stocking first at one spot
-    rows.sort(key=lambda r: round(r['km'], 3))
-    return {'items': rows[:limit], 'total': len(rows), 'capped': capped or len(rows) >= 2000}
+    services = [{'cls':c,'name':n or '', 'lon':x,'lat':y,'_km':km,
+                 '_order':_content_order((n,c,y,x,None,None,None))}
+                for c,n,x,y,km,date in service_rows]
+    services.sort(key=lambda r: r['_order'])
+    services = dedupe_named(services)  # content decides the named representative
+    services.sort(key=lambda r: round(r['_km'],3))
+    total = len(services) + len(resource_rows)
+    take = limit if limit >= 0 else max(0,total+limit)
+    out, i, j = [], 0, 0
+    # Each input already has the distance/date/content order used before its cap.
+    # Merge only the displayed prefix; parse detail and compute bearings only there.
+    while len(out) < take and (i < len(services) or j < len(resource_rows)):
+        service = i < len(services)
+        if service and j < len(resource_rows):
+            row = resource_rows[j]
+            sd, rd = round(services[i]['_km'],3), round(row[8],3)
+            service = sd < rd or (sd == rd and not row[9] and services[i]['_order'] < _resource_order(row))
+        if service:
+            row = services[i]
+            i += 1
+            item = {k:v for k,v in row.items() if not k.startswith('_')}
+            item.update(label=HELP.get(item['cls'],item['cls']),summary='',detail={},source='')
+        else:
+            id_,k,n,y,x,raw,source,source_id,km,date = resource_rows[j]
+            j += 1
+            detail = json.loads(raw or '{}')
+            item = {'cls':k,'label':HELP[k],'name':n or '', 'lat':y,'lon':x,'detail':detail,
+                    'summary':_resource_summary(k,detail),'source':source or ''}
+        item['km'],item['dir'] = haversine(lat,lon,item['lat'],item['lon'])
+        out.append(item)
+    return {'items':out,'total':total,'capped':capped or total>=2000}
 
 
 def near(lat, lon, classes, limit=8):
@@ -1680,23 +1789,7 @@ def _water_places(g, q, limit=10, near=None):
     db = map_sets.connection(lastbook_paths.DATA, path)
     if db is None:
         return []
-    try:
-        rows, full = [], False
-        for ws in word_sets(core):
-            if rows and len(ws) < len(core) and full:
-                break  # every word matched: no need to loosen
-            if ws:
-                rows += db.execute('SELECT r.kind,r.name,r.lat,r.lon,r.detail FROM water_fts f JOIN resource r ON r.id=f.rowid WHERE water_fts MATCH ? LIMIT 6000',
-                                   (' '.join('"%s"*' % w.replace('"', '') for w in ws),)).fetchall()
-                if len(ws) == len(core):
-                    full = bool(rows)
-        rows = list(dict.fromkeys(rows))
-    except sqlite3.OperationalError:  # index not built yet (import still running): slower scan
-        cond = ' AND '.join("(r.name LIKE ? OR (r.kind='dam' AND r.detail LIKE ?))" for _ in core)
-        rows = db.execute(f"SELECT r.kind,r.name,r.lat,r.lon,r.detail FROM resource r WHERE r.kind IN ('dam','reservoir','lake') AND r.name!='' AND {cond} LIMIT 300",
-                          [x for w in core for x in (f'%{w}%', f'%{w}%')]).fetchall()
-    out = []
-    for kind, name, lat, lon, raw in rows:
+    def candidate(kind, name, lat, lon, raw):
         d = json.loads(raw or '{}')
         text = (name + ' ' + (d.get('other_names') or '')).lower()
         score = (sum(w in text for w in words) * 2 + (core[0] in text) + (kind != 'dam') + (name.lower() == q.lower().strip()) * 3
@@ -1707,8 +1800,32 @@ def _water_places(g, q, limit=10, near=None):
         if near:
             km = haversine(near[0], near[1], lat, lon)[0]
             away = f" · {km / 1.609:,.0f} mi away" if km >= 1.6 else ' · nearby'
-        out.append((score, {'name': name, 'kind': {'dam': 'Dam', 'reservoir': 'Reservoir', 'lake': 'Lake'}[kind],
-                            'detail': (where or 'United States') + extra + away, 'lat': lat, 'lon': lon, 'source': 'water', 'onMap': True}))
+        return score, {'name': name, 'kind': {'dam': 'Dam', 'reservoir': 'Reservoir', 'lake': 'Lake'}[kind],
+                            'detail': (where or 'United States') + extra + away, 'lat': lat, 'lon': lon, 'source': 'water', 'onMap': True}
+    db.create_function('water_score',5,lambda *r: candidate(*r)[0],deterministic=True)
+    db.create_function('water_detail',5,lambda *r: candidate(*r)[1]['detail'],deterministic=True)
+    fields = 'r.kind,r.name,r.lat,r.lon,r.detail'
+    order = (' ORDER BY water_score(' + fields + ') DESC,r.name,'
+             "CASE r.kind WHEN 'dam' THEN 'Dam' WHEN 'reservoir' THEN 'Reservoir' ELSE 'Lake' END,"
+             'r.lat,r.lon,water_detail(' + fields + ')')
+    try:
+        rows, full = [], False
+        for ws in word_sets(core):
+            if rows and len(ws) < len(core) and full:
+                break
+            if ws:
+                rows += db.execute('SELECT ' + fields + ' FROM water_fts f JOIN resource r ON r.id=f.rowid '
+                                   'WHERE water_fts MATCH ?' + order + ' LIMIT 6000',
+                                   (' '.join('"%s"*' % w.replace('"','') for w in ws),)).fetchall()
+                if len(ws) == len(core):
+                    full = bool(rows)
+        rows = list(dict.fromkeys(rows))
+    except sqlite3.OperationalError:  # index not built yet: rank the scan before capping
+        cond = ' AND '.join("(r.name LIKE ? OR (r.kind='dam' AND r.detail LIKE ?))" for _ in core)
+        rows = db.execute('SELECT ' + fields + " FROM resource r WHERE r.kind IN ('dam','reservoir','lake') "
+                          "AND r.name!='' AND " + cond + order + ' LIMIT 300',
+                          [x for w in core for x in (f'%{w}%',f'%{w}%')]).fetchall()
+    out = [candidate(*r) for r in rows]
     out.sort(key=lambda t: (-t[0], _place_order(t[1])))
     return out
 
@@ -1756,22 +1873,6 @@ def places(q, limit=20, near=None):
     words = re.findall(r'\w+', q)
     if not words:
         return []
-    rows = []
-    full = False
-    for db in _map_dbs('places.sqlite'):
-        full = False
-        for ws in word_sets(words):
-            if full and len(ws) < len(words):
-                break
-            if not ws:
-                continue
-            found = db.execute('SELECT p.name,p.kind,p.detail,p.lat,p.lon,p.rank,p.source FROM place_fts f JOIN place p ON p.id=f.rowid '
-                               'WHERE place_fts MATCH ? ORDER BY p.rank, bm25(place_fts) LIMIT 200',
-                               (' '.join('"%s"*' % w.replace('"', '') for w in ws),)).fetchall()
-            rows += found
-            if len(ws) == len(words):
-                full = bool(found)
-    rows = list(dict.fromkeys(rows))
     def norm(t):
         return ' '.join(re.sub(r'\bsaint\b', 'st', re.sub(r'[^\w ]+', ' ', t.lower())).split())
     ql = norm(q)
@@ -1780,7 +1881,7 @@ def places(q, limit=20, near=None):
 
     def importance(r):
         # GNIS has no population: use OpenStreetMap's city/town tag near the same point so the big Springfield comes first
-        if not nationals or norm(r[0]) != ql or len(size) > 80:
+        if not nationals or norm(r[0]) != ql:
             return 3
         k = (round(r[3], 2), round(r[4], 2))
         if k not in size:
@@ -1790,8 +1891,38 @@ def places(q, limit=20, near=None):
             size[k] = min((hit for hit in hits if hit is not None), default=2)
         return size[k]
     home = near or home_area()
-    rows.sort(key=lambda r: (norm(r[0]) != ql, not norm(r[0]).startswith(ql), r[5] > 2 and norm(r[0]) == ql and importance(r),
-                             -round(near_bonus(home, r[3], r[4])), r[5], _content_order((r[0],r[1],r[3],r[4],r[6],r[2]))))
+    def rank(r):
+        return (norm(r[0]) != ql, not norm(r[0]).startswith(ql),
+                r[5] > 2 and norm(r[0]) == ql and importance(r),
+                -round(near_bonus(home,r[3],r[4])),r[5],
+                _content_order((r[0],r[1],r[3],r[4],r[6],r[2])))
+    rows = []
+    for db in _map_dbs('places.sqlite'):
+        db.create_function('place_norm',1,norm,deterministic=True)
+        db.create_function('place_bonus',2,lambda y,x: round(near_bonus(home,y,x)),deterministic=True)
+        db.create_function('place_importance',4,
+                           lambda n,y,x,r: importance((n,None,None,y,x,r)),deterministic=True)
+        # Candidate caps and the union use precisely the same relevance/content
+        # order. FTS bm25 is corpus-dependent and is not part of the final rank.
+        order = ('place_norm(p.name)!=?,substr(place_norm(p.name),1,length(?))!=?,'
+                 'CASE WHEN p.rank>2 AND place_norm(p.name)=? '
+                 'THEN place_importance(p.name,p.lat,p.lon,p.rank) ELSE 0 END,'
+                 'place_bonus(p.lat,p.lon) DESC,p.rank,p.name,p.kind,p.lat,p.lon,p.source,p.detail')
+        full = False
+        for ws in word_sets(words):
+            if full and len(ws) < len(words):
+                break
+            if not ws:
+                continue
+            found = db.execute('SELECT p.name,p.kind,p.detail,p.lat,p.lon,p.rank,p.source '
+                               'FROM place_fts f JOIN place p ON p.id=f.rowid '
+                               'WHERE place_fts MATCH ? ORDER BY ' + order + ' LIMIT 200',
+                               (' '.join('"%s"*' % w.replace('"','') for w in ws),ql,ql,ql,ql)).fetchall()
+            rows += found
+            if len(ws) == len(words):
+                full = bool(found)
+    rows = list(dict.fromkeys(rows))
+    rows.sort(key=rank)
     seen, out = set(), []
     for name, kind, detail, lat, lon, rank, src in rows:
         k = (name.lower(), round(lat, 2), round(lon, 2))
