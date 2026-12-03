@@ -1718,14 +1718,27 @@ def _member_services(queries, centre, limit=2000, single_source=False):
         raw_count = store.execute('SELECT COUNT(*) FROM services').fetchone()[0]
         store.create_function('service_name',1,lambda n: (n or '').lower(),deterministic=True)
         def representatives():
-            group, positions = None, {}
+            group, positions, nonfinite, exact = None, {}, [], set()
             yn, yd = (.0007).as_integer_ratio()
             xn, xd = (.0009).as_integer_ratio()
             for cls,name,x,y,km in store.execute('SELECT * FROM services ORDER BY service_name(name),name,cls,lat,lon'):
                 key = (name or '').lower()
                 if key != group:
-                    group, positions = key, {}
+                    group, positions, nonfinite, exact = key, {}, [], set()
                 if name:
+                    if not (math.isfinite(y) and math.isfinite(x)):
+                        # Preserve the old predicate and subsequent round(km)
+                        # error for coordinates which cannot have bucket keys.
+                        if any(abs(y-oy)<.0007 and abs(x-ox)<.0009
+                               for bucket in (*positions.values(), nonfinite) for oy,ox in bucket):
+                            continue
+                        nonfinite.append((y,x))
+                        yield cls,name,x,y,round(km,3),''
+                        continue
+                    if (y,x) in exact:  # a kept exact repeat always satisfies both strict thresholds
+                        continue
+                    if nonfinite and any(abs(y-oy)<.0007 and abs(x-ox)<.0009 for oy,ox in nonfinite):
+                        continue
                     # Exact floor divisions keep true neighbours in the 3x3
                     # window even when float division rounds at a bucket edge.
                     a,b = y.as_integer_ratio()
@@ -1736,6 +1749,7 @@ def _member_services(queries, centre, limit=2000, single_source=False):
                            for oy,ox in positions.get((iy,ix),())):
                         continue
                     positions.setdefault((by,bx),[]).append((y,x))
+                    exact.add((y,x))
                 yield cls,name,x,y,round(km,3),''
         rows = heapq.nsmallest(limit+1,representatives(),
             key=lambda r: (r[4],_content_order((r[1],r[0],r[3],r[2],None,None,None))))
@@ -1870,22 +1884,32 @@ def _water_places(g, q, limit=10, near=None):
     # matching inventory once, retaining only the best distinct display prefix.
     # No raw LIMIT can hide a new display key behind duplicate lake records.
     try:
-        matches, full = set(), False
-        for ws in word_sets(core):
-            if full and len(ws) < len(core):
-                break
-            if ws:
-                match = ' '.join('"%s"*' % w.replace('"','') for w in ws)
-                found = [row[0] for row in db.execute(
-                    'SELECT rowid FROM water_fts WHERE water_fts MATCH ?', (match,))]
-                matches.update(found)
-                if len(ws) == len(core):
-                    full = bool(found)
-        if not matches:
-            return []
+        from io import StringIO
+        with StringIO() as matches:
+            matches.write('[')
+            full = False
+            for ws in word_sets(core):
+                if full and len(ws) < len(core):
+                    break
+                if ws:
+                    match = ' '.join('"%s"*' % w.replace('"','') for w in ws)
+                    sql = 'SELECT rowid FROM water_fts WHERE water_fts MATCH ?'
+                    # Cached execute eagerly materializes tuples. Stream exact
+                    # integer JSON instead; SQL IN deduplicates repeated ids.
+                    rows = db.rows(sql,(match,)) if hasattr(db,'rows') else db.execute(sql,(match,))
+                    found = False
+                    for rowid, in rows:
+                        matches.write(f'{rowid},')
+                        found = True
+                    if len(ws) == len(core):
+                        full = found
+            if matches.tell() == 1:
+                return []
+            matches.seek(matches.tell()-1)  # replace the final comma
+            matches.write(']')
+            parameters = [matches.getvalue()]
         # Reuse the rowids without another MATCH or a variable per result.
         sql = 'SELECT ' + fields + ' FROM resource r WHERE r.id IN (SELECT value FROM json_each(?))'
-        parameters = [json.dumps(list(matches))]
         cap = max(6000,limit)
     except sqlite3.OperationalError:  # supported unindexed inventory
         cond = ' AND '.join("(r.name LIKE ? OR (r.kind='dam' AND r.detail LIKE ?))" for _ in core)
