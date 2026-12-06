@@ -23,6 +23,107 @@ class MapSetsTest(unittest.TestCase):
         (self.lib / install.REGISTRY).write_text(
             json.dumps({'active': next(iter(maps), 'base'), 'maps': maps}), encoding='utf-8')
 
+    def test_setup_checks_geographic_pair_before_replacing_an_installed_map(self):
+        from contextlib import closing
+        import hashlib
+        import shutil
+        from unittest import mock
+        import zlib
+
+        from engine import map_sets
+        from engine.setup import geometry_pair as geo
+        import server
+
+        lib = self.lib / 'paired-map-library'
+        self.addCleanup(map_sets.close_all, lib)
+
+        def unit(label, map_name='RI'):
+            root = self.lib / label
+            national = root / geo.LEGACY
+            national.parent.mkdir(parents=True)
+            with closing(sqlite3.connect(national)) as db:
+                db.execute('CREATE TABLE feat(id INTEGER PRIMARY KEY,layer TEXT,cls TEXT,name TEXT,minz INTEGER,geom BLOB)')
+                db.execute('CREATE VIRTUAL TABLE feat_idx USING rtree(id,minx,maxx,miny,maxy,minz,maxz)')
+            places = national.with_name('places.sqlite')
+            title = f'{label} inventory'
+            with closing(sqlite3.connect(places)) as db, db:
+                db.executescript('CREATE TABLE place(id INTEGER PRIMARY KEY,name,kind,detail,lat,lon,rank,source); '
+                                 'CREATE VIRTUAL TABLE place_fts USING fts5(name,detail);')
+                db.execute("INSERT INTO place VALUES (1,?,'Town',?,40,-71,1,'fixture')", (title, map_name))
+                db.execute('INSERT INTO place_fts(rowid,name,detail) VALUES (1,?,?)', (title, map_name))
+            return root
+
+        def marker(root):
+            return {'layout': geo.LAYOUT, 'index_sha256': hashlib.sha256((root / geo.INDEX).read_bytes()).hexdigest(),
+                    'blocks_sha256': hashlib.sha256((root / geo.BLOCKS).read_bytes()).hexdigest()}
+
+        def manifest(root, name='RI', geometry=None):
+            files = {path.relative_to(root).as_posix(): path.stat().st_size
+                     for path in (root / 'derived/geo').iterdir()}
+            data = {'name': name, 'files': files}
+            if geometry is not None:
+                data['geometry'] = geometry
+            (root / 'map-set.json').write_text(json.dumps(data), encoding='utf-8')
+
+        def write_pair(root, ident, payload):
+            bounds = (-71., -70., 40., 41., 4, 17)
+            index = b'LBIX\x01\x00\x01\x00' + geo.U32.pack(geo.LEAF.size)
+            index += geo.NODE.pack(*bounds, 0, 1) + geo.LEAF.pack(*bounds, ident)
+            (root / geo.INDEX).write_bytes(index)
+            compressor = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+            raw = geo.RECORD.pack(ident, 0, 65535, geo.RECORD.size, geo.RECORD.size, len(payload)) + payload
+            block = compressor.compress(raw) + compressor.flush()
+            styles = b'[["road","residential",4]]'
+            header = geo.HEADER.pack(b'LBG2', 128, 1, geo.HEADER.size + len(block), len(styles), 1)
+            (root / geo.BLOCKS).write_bytes(header + block + geo.DIRECTORY.pack(geo.HEADER.size, len(block)) + styles)
+
+        def snapshot():
+            return {p.relative_to(lib).as_posix(): p.read_bytes() for p in lib.rglob('*') if p.is_file()}
+
+        def search():
+            with mock.patch.object(server.lastbook_paths, 'DATA', lib):
+                return {r['name'] for r in server.places('inventory', near=(40, -71))}
+
+        ri, de = unit('original'), unit('Delaware', 'DE')
+        manifest(ri)
+        manifest(de, 'DE')
+        install.add_map(lib, 'RI', ri)
+        install.add_map(lib, 'DE', de)
+        self.assertEqual(search(), {'original inventory', 'Delaware inventory'})
+        before = snapshot()
+
+        good, other, oversized, no_reader = (unit(name) for name in ('updated', 'other', 'oversized', 'no reader'))
+        small = bytes((2, 4, 0, 0, 2, 2))
+        write_pair(good, 1, small)
+        write_pair(other, 2, small)
+        write_pair(oversized, 1, bytes(geo.MAX_BLOCK))
+        write_pair(no_reader, 1, small)
+        (no_reader / geo.LEGACY).unlink()
+        manifest(good, geometry=marker(good))
+        manifest(oversized, geometry=marker(oversized))
+        manifest(no_reader, geometry=marker(no_reader))
+        bad = [(oversized, 'Oversized inflated'), (no_reader, 'requires national.sqlite')]
+        for field in (geo.INDEX, geo.BLOCKS):
+            crossed = unit(Path(field).suffix)
+            for name in (geo.INDEX, geo.BLOCKS):
+                shutil.copyfile((other if field == name else good) / name, crossed / name)
+            manifest(crossed, geometry=marker(good))
+            bad.append((crossed, 'checksum mismatch'))
+
+        for src, error in bad:
+            with self.subTest(case=src.name), mock.patch.object(install, 'swap_map') as swap:
+                with self.assertRaisesRegex(install.Refused, error):
+                    install.add_map(lib, 'RI', src)
+                swap.assert_not_called()
+                self.assertEqual(snapshot(), before)
+        install.add_map(lib, 'RI', good)
+        self.assertTrue((install.map_unit(lib, 'RI') / geo.BLOCKS).is_file())
+        self.assertEqual(search(), {'updated inventory', 'Delaware inventory'})
+        map_sets.close_all(lib)
+        self.assertEqual(search(), {'updated inventory', 'Delaware inventory'})
+        self.assertEqual({k: v for k, v in snapshot().items() if '/maps/DE/' in k},
+                         {k: v for k, v in before.items() if '/maps/DE/' in k})
+
     def test_update_releases_only_the_updated_maps_sqlite_files(self):
         from contextlib import closing
         from unittest import mock

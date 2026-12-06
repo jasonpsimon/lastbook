@@ -20,9 +20,12 @@ import threading
 import time
 import uuid
 import zipfile
+import zlib
 from bisect import bisect_right
 from itertools import accumulate
 from pathlib import Path, PurePosixPath
+
+from . import geometry_pair
 
 DATA_NAME = 'LastbookData'
 CATALOG = Path('library-data') / 'catalog.json'
@@ -108,7 +111,8 @@ def _member_parts(info, top_optional=False):
     return parts
 
 
-MAP_FIXED = {'map-set.json', 'derived/geo/national-status.json', 'derived/geo/socal-cells.json', 'library-data/geography/resources/atlas.sqlite'}
+MAP_FIXED = {'map-set.json', 'derived/geo/national-status.json', 'derived/geo/socal-cells.json',
+             'library-data/geography/resources/atlas.sqlite'} | geometry_pair.FILES
 MAP_DIRS = {'', 'derived', 'derived/geo', 'library-data', 'library-data/geography', 'library-data/geography/resources'}
 MAP_SQLITE = re.compile(r'derived/geo/[A-Za-z0-9._-]+\.sqlite')
 REGISTRY = Path('derived') / 'geo' / 'maps.json'     # the library's map registry: {active, maps: {name: {label}}}
@@ -718,8 +722,11 @@ def _add_map(lib, name, src, label=None, source_files=None):
                    for file, digest in source_files.items())):
         raise Refused('unpack', 'The map download record is invalid.')
     src = Path(src)
-    check_map(src)
-    s = map_set(src)
+    s = check_map(src)
+    try:
+        geometry_pair.verify(src, s)
+    except (OSError, ValueError, zlib.error) as error:
+        raise Refused('unpack', f'The staged map has an invalid geometry pair ({error}).') from error
     if s and s.get('name') and s['name'] != name:
         raise Refused('unpack', f'The map says it is {s["name"]!r}, not {name!r}.')
     reg = _registry_for_write(lib)
