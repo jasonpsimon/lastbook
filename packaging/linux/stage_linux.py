@@ -27,7 +27,7 @@ PROGRAM_FILES = (
     'engine/saved_pages.py', 'engine/address_search.py', 'engine/page_tables.py', 'engine/update.py', 'engine/notes.py',
     'engine/model_server.py', 'engine/map_sets.py',
     'engine/setup/__init__.py', 'engine/setup/api.py', 'engine/setup/download.py', 'engine/setup/hardware.py',
-    'engine/setup/install.py', 'engine/setup/manifest.py', 'engine/setup/roots.pem',
+    'engine/setup/geometry_pair.py', 'engine/setup/install.py', 'engine/setup/manifest.py', 'engine/setup/roots.pem',
 )
 LAUNCHER = 'packaging/linux/lastbook.py'   # lays the folder out as a PyInstaller build is, then starts app/main.py
 
