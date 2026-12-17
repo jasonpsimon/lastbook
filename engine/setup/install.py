@@ -20,9 +20,12 @@ import threading
 import time
 import uuid
 import zipfile
+import zlib
 from bisect import bisect_right
 from itertools import accumulate
 from pathlib import Path, PurePosixPath
+
+from . import geometry_pair
 
 DATA_NAME = 'LastbookData'
 CATALOG = Path('library-data') / 'catalog.json'
@@ -108,7 +111,8 @@ def _member_parts(info, top_optional=False):
     return parts
 
 
-MAP_FIXED = {'map-set.json', 'derived/geo/national-status.json', 'derived/geo/socal-cells.json', 'library-data/geography/resources/atlas.sqlite'}
+MAP_FIXED = {'map-set.json', 'derived/geo/national-status.json', 'derived/geo/socal-cells.json',
+             'library-data/geography/resources/atlas.sqlite'} | geometry_pair.FILES
 MAP_DIRS = {'', 'derived', 'derived/geo', 'library-data', 'library-data/geography', 'library-data/geography/resources'}
 MAP_SQLITE = re.compile(r'derived/geo/[A-Za-z0-9._-]+\.sqlite')
 REGISTRY = Path('derived') / 'geo' / 'maps.json'     # the library's map registry: {active, maps: {name: {label}}}
@@ -706,14 +710,6 @@ def _restore_map_files(source, target, files):
 
 
 def add_map(lib, name, src, label=None, source_files=None):
-    """Release this map's readers before a live install or update, just as for removal."""
-    from engine import map_sets
-    with map_sets.releasing(lib, str(name)):
-        with _remove_registry_lock:
-            return _add_map(lib, name, src, label, source_files)
-
-
-def _add_map(lib, name, src, label=None, source_files=None):
     """Install one map's files (from an unpacked map unit `src`) into the library. It adds; it never removes a different map.
     A new map becomes the active one; re-adding the same name upgrades it in place."""
     lib = Path(lib)
@@ -728,10 +724,21 @@ def _add_map(lib, name, src, label=None, source_files=None):
                    for file, digest in source_files.items())):
         raise Refused('unpack', 'The map download record is invalid.')
     src = Path(src)
-    check_map(src)
-    s = map_set(src)
+    s = check_map(src)
     if s and s.get('name') and s['name'] != name:
         raise Refused('unpack', f'The map says it is {s["name"]!r}, not {name!r}.')
+    # The staged files belong to this job. Check them before closing any live readers.
+    try:
+        geometry_pair.verify(src, s)
+    except (OSError, ValueError, RecursionError, zlib.error) as error:
+        raise Refused('unpack', f'The staged map has an invalid geometry pair ({error}).') from error
+    from engine import map_sets
+    with map_sets.releasing(lib, name):
+        with _remove_registry_lock:
+            return _add_map(lib, name, src, label, source_files)
+
+
+def _add_map(lib, name, src, label=None, source_files=None):
     reg = _registry_for_write(lib)
     if reg is None:
         old = _legacy_map_name(lib)
