@@ -86,7 +86,8 @@ def build(unit: Path, name='RI', variant=0, paired=True, place=None) -> Path:
     (unit / LEGACY).parent.mkdir(parents=True, exist_ok=True)
     features = {}
     with closing(sqlite3.connect(unit / LEGACY)) as db, db:
-        db.executescript('CREATE TABLE feat(id INTEGER PRIMARY KEY,layer TEXT,cls TEXT,name TEXT,minz INTEGER,geom BLOB);'
+        db.executescript('CREATE TABLE poi(cls TEXT,name TEXT,lon REAL,lat REAL);'
+                         'CREATE TABLE feat(id INTEGER PRIMARY KEY,layer TEXT,cls TEXT,name TEXT,minz INTEGER,geom BLOB);'
                          'CREATE VIRTUAL TABLE feat_idx USING rtree(id,minx,maxx,miny,maxy,minz,maxz);')
         for ident in range(1, ROWS+1):
             x = -71418000 + ((ident * 197) % 512) * 32

@@ -1,7 +1,9 @@
 """Offline checks for #627. Uses real Setup staging and map replacement."""
 import json
+from contextlib import closing
 from pathlib import Path
 import shutil
+import sqlite3
 import struct
 import tempfile
 import unittest
@@ -107,6 +109,10 @@ class GeometryPair(unittest.TestCase):
             ('wrong_version', lambda p: edit(p / geo.INDEX, 4, '<H', 2), 'index version'),
             ('root', lambda p: edit(p / geo.INDEX, 16+18, '<I', 1), 'index root'),
             ('child', lambda p: edit(p / geo.INDEX, 40+22*768+18, '<I', 769), 'child range'),
+            ('root_nan', lambda p: edit(p / geo.INDEX, 16, '<f', float('nan')), 'index bounds'),
+            ('node_infinite', lambda p: edit(p / geo.INDEX, 40+22*768+12, '<f', float('inf')), 'index bounds'),
+            ('leaf_reversed', lambda p: edit(p / geo.INDEX, 40, '<f', 0), 'index bounds'),
+            ('leaf_zoom', lambda p: edit(p / geo.INDEX, 40+16, '<B', 21), 'index bounds'),
         ]
         for label, change, reason in cases:
             with self.subTest(case=label):
@@ -114,6 +120,18 @@ class GeometryPair(unittest.TestCase):
                 change(unit)
                 fixture.manifest(unit)
                 self.reject(unit, reason)
+
+    def test_sibling_ranges_cover_each_child_once_in_any_order(self):
+        # The builder sorts parents after assigning ranges. Swap the first two intact nodes.
+        path = self.good / geo.INDEX
+        data = path.read_bytes()
+        start = 40 + 22 * fixture.ROWS
+        path.write_bytes(data[:start] + data[start+24:start+48] + data[start:start+24] + data[start+48:])
+        geo.verify(self.good, fixture.manifest(self.good))
+        # [31,63) and [0,32) still sum to 64 but duplicate leaf 31 and lose leaf 63.
+        edit(path, start + 18, '<I', 31)
+        fixture.manifest(self.good)
+        self.reject(self.good, 'child ranges')
 
     def test_inflated_limit_and_original_demo_limit(self):
         self.assertEqual(geo.MAX_BLOCK, 4 * 1024**2)
@@ -151,6 +169,22 @@ class GeometryPair(unittest.TestCase):
                 (unit / 'map-set.json').write_text(json.dumps(doc), encoding='utf-8')
                 self.reject(unit, reason)
 
+    def test_paired_map_needs_the_sqlite_tables_used_by_tiles_and_nearby_search(self):
+        # An empty poi table is fine. A missing table breaks searches across installed maps.
+        geo.verify(self.good, install.check_map(self.good))
+        for label, sql, reason in [
+                ('no_poi', 'DROP TABLE poi', 'Unreadable national.sqlite'),
+                ('no_rowid', 'DROP TABLE poi; CREATE TABLE poi(cls,name,lon,lat,'
+                             'PRIMARY KEY(name,lon,lat)) WITHOUT ROWID', 'Unreadable national.sqlite'),
+                ('empty_blob', "UPDATE feat SET geom=x''", 'feature geometry'),
+                ('bad_length', "UPDATE feat SET geom=x'0102030405'", 'feature geometry')]:
+            with self.subTest(case=label):
+                unit = shutil.copytree(self.good, self.root / label)
+                with closing(sqlite3.connect(unit / geo.LEGACY)) as db, db:
+                    db.executescript(sql)
+                fixture.manifest(unit)
+                self.reject(unit, reason)
+
     def stage(self, unit):
         work = api._work_for(self.lib)
         staged = work / 'unpack-map' / install.DATA_NAME
@@ -177,9 +211,7 @@ class GeometryPair(unittest.TestCase):
                 shutil.rmtree(api._work_for(self.lib))
 
     def test_find_after_live_update_and_restart(self):
-        from contextlib import closing
         import os
-        import sqlite3
         import subprocess
         import sys
         import server
